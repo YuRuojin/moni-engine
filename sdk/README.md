@@ -37,7 +37,11 @@
 
 ## 游戏工程与锁文件
 
-[Moni 游戏工程与锁文件](project-format.md) 定义 `.mngp`、`moni.lock` 和独立项目的基础 CLI。
+[Moni 游戏工程与锁文件](project-format.md) 定义 `.mngp`（含 `build` 导出配置）、`moni.lock` 和独立项目的基础 CLI。
+
+## 构建与导出
+
+[构建与导出契约](build.md) 定义构建计划、内容来源与内容包、`build.json` 导出清单、构建报告、MSIX 打包与 Authenticode 签名、引擎分发与安装。
 
 ## 插件清单与组合
 
@@ -57,4 +61,4 @@
 
 ## 当前限制
 
-已有 `.mnsc` v2、v1 迁移、核心组件注册表和静态插件清单，但没有外部插件清单加载、公开 SDK crate、稳定 ABI、代码生成、权限执行器或动态第三方组件注册。
+已有 `.mnsc` v2、v1 迁移、核心组件注册表、静态插件清单和宿主权限执行（实现位于 `crates/moni-core/src/host.rs`，契约见 [插件权限、完整性与隔离](security.md)），但没有外部插件清单加载、公开 SDK crate、稳定 ABI、代码生成或动态第三方组件注册。

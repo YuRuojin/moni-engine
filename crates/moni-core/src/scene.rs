@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -48,18 +46,116 @@ struct SceneEntity {
     components: BTreeMap<String, Value>,
 }
 
-pub fn load_scene(path: &Path) -> anyhow::Result<World> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("could not read scene {}", path.display()))?;
-    let value: Value = serde_json::from_str(&contents)
-        .with_context(|| format!("could not parse scene {}", path.display()))?;
+/// Loads a `.mnsc` scene through `source`: reads it, migrates it to the
+/// current scene version, validates the structure and core components, and
+/// reads referenced script files through the same source. `scene_path` is
+/// relative to the source root.
+pub fn load_scene_from(
+    source: &dyn crate::content::ContentSource,
+    scene_path: &str,
+) -> anyhow::Result<World> {
+    let contents = read_scene_text(source, scene_path)?;
+    let scene = parse_scene(&contents, scene_path)?;
+    world_from_scene(scene, scene_path, source)
+}
+
+/// Validates scene structure without reading external script sources, so
+/// tools such as `moni doctor` can inspect a freshly created project before
+/// its scripts were compiled. Returns the entity count.
+pub fn validate_scene_from(
+    source: &dyn crate::content::ContentSource,
+    scene_path: &str,
+) -> anyhow::Result<usize> {
+    let contents = read_scene_text(source, scene_path)?;
+    let scene = parse_scene(&contents, scene_path)?;
+    let registry = ComponentRegistry::new();
+    for entity in &scene.entities {
+        if entity.id == 0 {
+            bail!("scene entity IDs must be positive in {scene_path}");
+        }
+        if entity.name.trim().is_empty() {
+            bail!("scene entity {} has an empty name", entity.id);
+        }
+        for (id, raw) in &entity.components {
+            if let Some(descriptor) = registry.resolve(id) {
+                descriptor
+                    .deserialize(raw)
+                    .map_err(|error| anyhow::anyhow!("component '{id}': {error}"))?;
+            }
+        }
+    }
+    Ok(scene.entities.len())
+}
+
+/// Saves the world as a `.mnsc` scene through `source` (atomically).
+pub fn save_scene_to(
+    source: &dyn crate::content::ContentSource,
+    world: &World,
+    name: &str,
+    scene_path: &str,
+) -> anyhow::Result<()> {
+    let value = scene_value(world, name)?;
+    write_scene_value(source, &value, scene_path)
+}
+
+/// Registry-aware save: identical to [`save_scene_to`] except the scene root
+/// extensions carry the [`COMPONENT_VERSIONS_KEY`] table (used dynamic
+/// component id -> version). The live `world` is never mutated; the table is
+/// rebuilt per actual content via [`collect_component_versions`]: components
+/// with a retained live-world entry (unregistered or future-version data)
+/// keep that version, everything else records the registry's current
+/// version, and the key disappears when no entry remains. Versions reflect
+/// the registry's current schema, matching the load-side rule that
+/// migrated/validated data sits at the registry version.
+pub fn save_scene_with_registry_to(
+    source: &dyn crate::content::ContentSource,
+    world: &World,
+    name: &str,
+    scene_path: &str,
+    registry: &ComponentRegistry,
+) -> anyhow::Result<()> {
+    let value = scene_value_with_registry(world, name, registry)?;
+    write_scene_value(source, &value, scene_path)
+}
+
+fn write_scene_value(
+    source: &dyn crate::content::ContentSource,
+    value: &Value,
+    scene_path: &str,
+) -> anyhow::Result<()> {
+    let contents = serde_json::to_string_pretty(value)?;
+    source
+        .write(scene_path, contents.as_bytes())
+        .with_context(|| format!("could not write scene '{scene_path}'"))
+}
+
+fn read_scene_text(
+    source: &dyn crate::content::ContentSource,
+    scene_path: &str,
+) -> anyhow::Result<String> {
+    let bytes = source
+        .read(scene_path)
+        .with_context(|| format!("could not read scene '{scene_path}'"))?;
+    String::from_utf8(bytes).with_context(|| format!("scene '{scene_path}' is not UTF-8 text"))
+}
+
+fn parse_scene(contents: &str, scene_path: &str) -> anyhow::Result<SceneFile> {
+    let value: Value = serde_json::from_str(contents)
+        .with_context(|| format!("could not parse scene '{scene_path}'"))?;
     let value = migrate_scene(value)?;
     let scene: SceneFile = serde_json::from_value(value)
-        .with_context(|| format!("invalid scene structure in {}", path.display()))?;
+        .with_context(|| format!("invalid scene structure in '{scene_path}'"))?;
     if scene.name.trim().is_empty() {
-        bail!("scene name must not be empty in {}", path.display());
+        bail!("scene name must not be empty in '{scene_path}'");
     }
+    Ok(scene)
+}
 
+fn world_from_scene(
+    scene: SceneFile,
+    scene_path: &str,
+    source: &dyn crate::content::ContentSource,
+) -> anyhow::Result<World> {
     let registry = ComponentRegistry::new();
     let asset_aliases = parse_asset_aliases(&scene.extensions)?;
     let mut world = World {
@@ -75,7 +171,7 @@ pub fn load_scene(path: &Path) -> anyhow::Result<World> {
     let mut highest_id = 0;
     for entity in scene.entities {
         if entity.id == 0 {
-            bail!("scene entity IDs must be positive in {}", path.display());
+            bail!("scene entity IDs must be positive in {scene_path}");
         }
         if entity.name.trim().is_empty() {
             bail!("scene entity {} has an empty name", entity.id);
@@ -97,7 +193,7 @@ pub fn load_scene(path: &Path) -> anyhow::Result<World> {
                 ComponentValue::Transform(value) => transform = value,
                 ComponentValue::Sprite(value) => sprite = Some(value),
                 ComponentValue::Model(value) => model = Some(value),
-                ComponentValue::Script(value) => script = Some(load_script(value)?),
+                ComponentValue::Script(value) => script = Some(load_script(value, source)?),
             }
         }
         let id = entity.id;
@@ -111,78 +207,13 @@ pub fn load_scene(path: &Path) -> anyhow::Result<World> {
             extensions,
         };
         if entities.insert(id, value).is_some() {
-            bail!("duplicate scene entity ID {id} in {}", path.display());
+            bail!("duplicate scene entity ID {id} in {scene_path}");
         }
         highest_id = highest_id.max(id);
     }
     world.entities = entities;
     world.next_entity_id = highest_id.saturating_add(1).max(1);
     Ok(world)
-}
-
-/// Validates scene structure without reading external script sources, so
-/// tools such as `moni doctor` can inspect a freshly created project before
-/// `npm run build` produces `build/*.js`. Returns the entity count.
-pub fn validate_scene_file(path: &Path) -> anyhow::Result<usize> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("could not read scene {}", path.display()))?;
-    let value: Value = serde_json::from_str(&contents)
-        .with_context(|| format!("could not parse scene {}", path.display()))?;
-    let value = migrate_scene(value)?;
-    let scene: SceneFile = serde_json::from_value(value)
-        .with_context(|| format!("invalid scene structure in {}", path.display()))?;
-    if scene.name.trim().is_empty() {
-        bail!("scene name must not be empty in {}", path.display());
-    }
-    let registry = ComponentRegistry::new();
-    for entity in &scene.entities {
-        if entity.id == 0 {
-            bail!("scene entity IDs must be positive in {}", path.display());
-        }
-        if entity.name.trim().is_empty() {
-            bail!("scene entity {} has an empty name", entity.id);
-        }
-        for (id, raw) in &entity.components {
-            if let Some(descriptor) = registry.resolve(id) {
-                descriptor
-                    .deserialize(raw)
-                    .map_err(|error| anyhow::anyhow!("component '{id}': {error}"))?;
-            }
-        }
-    }
-    Ok(scene.entities.len())
-}
-
-pub fn save_scene(world: &World, name: &str, path: &Path) -> anyhow::Result<()> {
-    let value = scene_value(world, name)?;
-    write_scene_value(&value, path)
-}
-
-/// Registry-aware save: identical to [`save_scene`] except the scene root
-/// extensions carry the [`COMPONENT_VERSIONS_KEY`] table (used dynamic
-/// component id -> version). The live `world` is never mutated; the table is
-/// rebuilt per actual content via [`collect_component_versions`]: components
-/// with a retained live-world entry (unregistered or future-version data)
-/// keep that version, everything else records the registry's current
-/// version, and the key disappears when no entry remains. Versions reflect
-/// the registry's current schema, matching the load-side rule that
-/// migrated/validated data sits at the registry version.
-pub fn save_scene_with_registry(
-    world: &World,
-    name: &str,
-    path: &Path,
-    registry: &ComponentRegistry,
-) -> anyhow::Result<()> {
-    let value = scene_value_with_registry(world, name, registry)?;
-    write_scene_value(&value, path)
-}
-
-fn write_scene_value(value: &Value, path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_string_pretty(value)?)?;
-    Ok(())
 }
 
 pub fn scene_value(world: &World, name: &str) -> anyhow::Result<Value> {
@@ -436,7 +467,7 @@ fn parse_asset_aliases(
     };
     let mut aliases = BTreeMap::new();
     for (alias, target) in map {
-        if !is_valid_alias(alias) {
+        if !crate::workspace::is_asset_alias(alias) {
             bail!(
                 "scene extensions.res alias '{alias}' is invalid; use 1-64 letters, digits, '-', '_', or '.' without '..'"
             );
@@ -444,18 +475,7 @@ fn parse_asset_aliases(
         let Some(target) = target.as_str() else {
             bail!("scene extensions.res alias '{alias}' must map to a string path");
         };
-        let target_path = std::path::Path::new(target);
-        if target.is_empty()
-            || target_path.is_absolute()
-            || target_path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::Prefix(_)
-                        | std::path::Component::RootDir
-                        | std::path::Component::ParentDir
-                )
-            })
-        {
+        if !crate::workspace::is_workspace_relative(target) {
             bail!("scene extensions.res alias '{alias}' must map to a workspace-relative path");
         }
         aliases.insert(alias.to_string(), target.to_string());
@@ -463,26 +483,23 @@ fn parse_asset_aliases(
     Ok(aliases)
 }
 
-fn is_valid_alias(alias: &str) -> bool {
-    !alias.is_empty()
-        && alias.len() <= 64
-        && !alias.contains("..")
-        && alias.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
-}
-
-fn load_script(component: ScriptComponent) -> anyhow::Result<ScriptState> {
+fn load_script(
+    component: ScriptComponent,
+    source: &dyn crate::content::ContentSource,
+) -> anyhow::Result<ScriptState> {
     if let Some(raw_path) = &component.source {
-        let path = crate::workspace_path(raw_path)?;
-        let source = fs::read_to_string(&path).with_context(|| {
+        if !crate::workspace::is_workspace_relative(raw_path) {
+            bail!("scene script path '{raw_path}' must stay inside the content root");
+        }
+        let bytes = source.read(raw_path).with_context(|| {
             format!(
-                "could not read scene script {}; run npm run build first",
-                path.display()
+                "could not read scene script '{raw_path}'; compile the project's TypeScript first"
             )
         })?;
+        let text = String::from_utf8(bytes)
+            .with_context(|| format!("scene script '{raw_path}' is not UTF-8 text"))?;
         Ok(ScriptState {
-            source,
+            source: text,
             source_path: Some(raw_path.clone()),
             enabled: true,
             last_error: None,
@@ -503,8 +520,17 @@ fn load_script(component: ScriptComponent) -> anyhow::Result<ScriptState> {
 mod tests {
     use super::*;
     use crate::components::{ComponentDescriptor, PropertyField, PropertySchema, PropertyType};
+    use crate::content::{ContentSource, DirectoryContentSource};
     use crate::engine::{Entity, Transform};
     use serde_json::json;
+    use std::path::Path;
+
+    /// A directory source over the crate directory, which is the working
+    /// directory of the test binary.
+    fn crate_source() -> DirectoryContentSource {
+        DirectoryContentSource::new(std::env::current_dir().expect("cwd"), true)
+            .expect("open the crate directory")
+    }
 
     fn health_descriptor() -> ComponentDescriptor {
         ComponentDescriptor::dynamic(
@@ -655,22 +681,40 @@ mod tests {
             value["extensions"].get(COMPONENT_VERSIONS_KEY).is_none(),
             "the registry-less save never injects the table"
         );
-        let path =
-            std::env::temp_dir().join(format!("moni-plain-save-{}.mnsc", std::process::id()));
-        save_scene(&world, "plain", &path).expect("save scene");
-        fs::remove_file(&path).ok();
+        let source = crate_source();
+        let path = scratch_file("plain-save");
+        save_scene_to(&source, &world, "plain", &path).expect("save scene");
+    }
+
+    /// A source-relative scratch file inside the crate's ignored target
+    /// directory.
+    fn scratch_file(label: &str) -> String {
+        let directory = crate::scratch::scratch_dir(Path::new(env!("CARGO_MANIFEST_DIR")), label);
+        let relative = directory
+            .strip_prefix(std::env::current_dir().expect("cwd"))
+            .expect("scratch directories live below the crate directory");
+        relative
+            .join("scene.mnsc")
+            .to_string_lossy()
+            .replace('\\', "/")
     }
 
     #[test]
     fn load_reads_scene_asset_aliases() {
-        // Test binaries run with the member crate as CWD; anchor on the repo
-        // root via the crate manifest location.
-        let scene_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testing/assets/benchmark-3d.mnsc");
-        let world = load_scene(&scene_path).expect("benchmark scene loads");
+        // Anchor on the repository root (two levels above the crate).
+        let source =
+            DirectoryContentSource::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."), true)
+                .expect("open the repository root");
+        let world = load_scene_from(&source, "testing/assets/benchmark-3d.mnsc")
+            .expect("benchmark scene loads");
         assert_eq!(
             world.asset_aliases.get("terrain").map(String::as_str),
             Some("testing/assets/benchmark.mnec")
+        );
+        assert_eq!(
+            validate_scene_from(&source, "testing/assets/benchmark-3d.mnsc").expect("validate"),
+            world.entities.len(),
+            "validation without script sources agrees on the entity count"
         );
     }
 
@@ -680,21 +724,20 @@ mod tests {
         world
             .asset_aliases
             .insert("hero".to_string(), "assets/hero.mnec".to_string());
-        let path = std::env::temp_dir().join(format!("moni-aliases-{}.mnsc", std::process::id()));
-        save_scene(&world, "aliases", &path).expect("save scene");
-        let value: Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("read saved scene"))
-                .expect("parse saved scene");
+        let source = crate_source();
+        let path = scratch_file("aliases");
+        save_scene_to(&source, &world, "aliases", &path).expect("save scene");
+        let value: Value = serde_json::from_slice(&source.read(&path).expect("read saved scene"))
+            .expect("parse saved scene");
         assert_eq!(
             value["extensions"]["res"]["hero"],
             json!("assets/hero.mnec")
         );
-        let loaded = load_scene(&path).expect("reload scene");
+        let loaded = load_scene_from(&source, &path).expect("reload scene");
         assert_eq!(
             loaded.asset_aliases.get("hero").map(String::as_str),
             Some("assets/hero.mnec")
         );
-        fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -703,11 +746,26 @@ mod tests {
         world
             .extensions
             .insert("res".to_string(), json!({ "bad path": "assets/hero.mnec" }));
-        let path =
-            std::env::temp_dir().join(format!("moni-aliases-bad-{}.mnsc", std::process::id()));
-        save_scene(&world, "aliases", &path).expect("save scene");
-        let error = load_scene(&path).expect_err("invalid alias table must fail");
+        let source = crate_source();
+        let path = scratch_file("aliases-bad");
+        save_scene_to(&source, &world, "aliases", &path).expect("save scene");
+        let error = load_scene_from(&source, &path).expect_err("invalid alias table must fail");
         assert!(error.to_string().contains("invalid"));
-        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn scene_paths_cannot_escape_the_content_root() {
+        let source = crate_source();
+        for path in ["../secret.mnsc", "/etc/passwd", "C:/Windows/win.ini", ""] {
+            assert!(
+                load_scene_from(&source, path).is_err(),
+                "'{path}' must be rejected"
+            );
+            assert!(save_scene_to(&source, &World::default(), "x", path).is_err());
+        }
+        assert!(
+            load_scene_from(&source, "target/no-such-scene.mnsc").is_err(),
+            "a missing scene is an error"
+        );
     }
 }

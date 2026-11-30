@@ -30,8 +30,9 @@ The current static FBX importer in [`fbx/`](fbx/README_en.md) supports geometry 
 
 ## Current implementations
 
-- [`fbx/`](fbx/README_en.md): FBX geometry, normals, node transforms, and material base colors.
-- [`runtime/`](runtime/README_en.md): bounded asynchronous loading, shared references, cancellation, timeout, and caching.
+- [`fbx/`](fbx/README_en.md): FBX geometry, normals, node transforms, and material base colors; it parses from memory bytes, so content-pack entries and disk files share one path.
+- [`runtime/`](runtime/README_en.md): bounded asynchronous loading, shared references, cancellation, timeout, and caching. Every read goes through the content source; the worker thread holds a handle to it, and the engine never reads the process working directory.
 - [`cooked/`](cooked/README_en.md): `.mnec` static geometry I/O and FBX conversion.
+- `export.rs`: the export content step (`core.assets`, step `assets`) collects files matching the project's `build.content` rules and records their digests; the script step replaces `.ts` with compiled output. `.fbx` is exported as-is (the runtime reads it) and `moni cook` is an explicit conversion.
 
-Initialization preloads through the same worker, while new models arrive through nonblocking `poll`. Virtual asset paths (`res://`, see [`runtime/`](runtime/README_en.md)) and opt-in hot reload are implemented; there is still no asset database, textures, animation, persistent import cache, dependency graph, or complete asset package, and cooked files are read individually.
+Virtual asset paths (`res://`) and opt-in hot reload are implemented. The render plugin replaces the loader and drops meshes from the previous source when the editor opens another project. There is still no asset database, textures, animation, persistent import cache, dependency graph, or complete asset package, and cooked files are read individually.

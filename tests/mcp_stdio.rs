@@ -31,7 +31,7 @@ const TOOL_NAMES: [&str; 14] = [
 
 #[test]
 fn mcp_stdio_server_handshake_lists_and_calls_tools() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_moni-engine"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_moni"))
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -88,10 +88,7 @@ fn mcp_stdio_server_handshake_lists_and_calls_tools() {
     }));
     let initialize = read_response(1);
     assert_eq!(initialize["error"], json!(null), "initialize succeeds");
-    assert_eq!(
-        initialize["result"]["serverInfo"]["name"],
-        json!("moni-engine")
-    );
+    assert_eq!(initialize["result"]["serverInfo"]["name"], json!("moni"));
     assert!(
         initialize["result"]["capabilities"]["tools"].is_object(),
         "tools capability is advertised"
@@ -122,10 +119,7 @@ fn mcp_stdio_server_handshake_lists_and_calls_tools() {
     assert_eq!(call["result"]["isError"], json!(false), "{call}");
     let structured = &call["result"]["structuredContent"];
     assert_eq!(structured["ok"], json!(true));
-    assert_eq!(
-        structured["result"]["protocol"],
-        json!("moni-engine-control/1")
-    );
+    assert_eq!(structured["result"]["protocol"], json!("moni-control/1"));
     assert_eq!(structured["result"]["session"]["profile"], json!("serve"));
 
     send(json!({
@@ -176,6 +170,24 @@ fn mcp_stdio_server_handshake_lists_and_calls_tools() {
     assert_eq!(
         info["result"]["structuredContent"]["result"]["entityCount"],
         json!(1)
+    );
+
+    // scene_save without a path is rejected up front with invalid_arguments.
+    send(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "scene_save", "arguments": {} },
+    }));
+    let missing_path = read_response(7);
+    assert_eq!(
+        missing_path["result"]["isError"],
+        json!(true),
+        "{missing_path}"
+    );
+    assert_eq!(
+        missing_path["result"]["structuredContent"]["error"]["code"],
+        json!("invalid_arguments")
     );
 
     // Closing stdin ends the server with a clean EOF quit.

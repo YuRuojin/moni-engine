@@ -12,8 +12,9 @@
 - Profile 工具：选择 bundles、应用有序补丁、导出和检查最终有效插件树。
 - 发布元数据：来源、签名、哈希、第三方许可和兼容目标。
 - 自动化 CLI：为开发者和 agent 提供与界面等价的插件、服务和 profile 操作及结构化错误。
+- 构建执行：[`build/`](build/README.md)（crate `moni-build`）执行导出计划：暂存目录、步骤调度、内容包、`build.json`、体积上限与原子移动。契约类型位于 [`crates/moni-core/src/build.rs`](../crates/moni-core/src/build.rs)，完整描述见 [`sdk/build.md`](../sdk/build.md)。
 
-命名 profile 与 bundles 属于 [`profiles/`](../profiles/README.md)，游戏包导出属于 [`plugins/platforms/`](../plugins/platforms/README.md)，插件接口和权限声明属于 [`sdk/`](../sdk/README.md)，编辑器内界面属于 [`plugins/editor/`](../plugins/editor/README.md)。
+命名 profile 与 bundles 属于 [`profiles/`](../profiles/README.md)，游戏包导出属于 [`plugins/platforms/`](../plugins/platforms/README.md)，构建契约的完整描述见 [`sdk/build.md`](../sdk/build.md)，插件接口和权限声明属于 [`sdk/`](../sdk/README.md)，编辑器内界面属于 [`plugins/editor/`](../plugins/editor/README.md)。
 
 ## 依赖与信任
 
@@ -28,4 +29,4 @@
 
 ## 当前限制
 
-已实现 `new`、`run`、`doctor` 和项目感知的 `profile dump`，支持模板复制、Git 初始化、锁文件生成/校验/更新/备份/回滚、权限差异接受和项目 TypeScript 构建。Hub、引擎安装器、插件注册表客户端、外部依赖安装和通用项目升级工具尚未实现。
+已实现 `new`、`run`、`doctor`、`build`、`dist`、`engine install/verify` 和项目感知的 `profile dump`，支持模板复制、Git 初始化、锁文件生成/校验/更新/备份/回滚、权限差异接受、内嵌 TypeScript 编译、Windows 导出与安装包、引擎分发与逐文件校验。Hub 图形界面、插件注册表客户端、引擎版本下载、外部依赖安装和通用项目升级工具尚未实现。

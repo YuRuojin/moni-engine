@@ -1,0 +1,38 @@
+{
+  "format": "moni-profiles",
+  "version": 1,
+  "bundles": {
+    "minimal": {
+      "plugins": []
+    },
+    "headless": {
+      "plugins": []
+    },
+    "default": {
+      "plugins": ["core.scripting", "core.simulation", "core.render", "core.fbx"]
+    },
+    "editor": {
+      "plugins": ["core.scripting", "core.simulation", "core.render", "core.fbx", "core.editor"]
+    },
+    "serve": {
+      "plugins": ["core.scripting", "core.simulation"]
+    }
+  },
+  "profiles": {
+    "minimal": ["minimal"],
+    "headless": ["headless"],
+    "default": ["default"],
+    "editor": ["editor"],
+    "serve": ["serve"]
+  },
+  "patches": {
+    "editor-tools": [
+      { "plugin": "core.editor", "enabled": true },
+      {
+        "plugin": "core.render",
+        "enabled": true,
+        "config": { "collectGpuTimestamps": false, "hotReload": false }
+      }
+    ]
+  }
+}

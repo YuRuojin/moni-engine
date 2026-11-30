@@ -1,5 +1,9 @@
+#[cfg(feature = "compile")]
+pub mod compile;
+pub mod plugin;
 pub mod runtime;
 
+pub use plugin::ScriptingPlugin;
 pub use runtime::QuickJsScriptRuntime;
 
 use std::cell::{Cell, RefCell};
@@ -11,10 +15,10 @@ use rquickjs::{Context, Function, Object, Runtime};
 use moni_core::engine::{Entity, Sprite};
 use moni_core::scene3d::{Model3d, Transform3d, Vector3};
 
-const SCRIPT_TIME_LIMIT: Duration = Duration::from_millis(50);
-const SCRIPT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
-const SCRIPT_STACK_LIMIT: usize = 256 * 1024;
-const MAX_COMMANDS_PER_TICK: usize = 1_024;
+pub const SCRIPT_TIME_LIMIT: Duration = Duration::from_millis(50);
+pub const SCRIPT_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+pub const SCRIPT_STACK_LIMIT: usize = 256 * 1024;
+pub const MAX_COMMANDS_PER_TICK: usize = 1_024;
 const MAX_LOGS_PER_TICK: usize = 128;
 const MAX_COMMAND_CHARS: usize = 64 * 1024;
 const MAX_LOG_CHARS: usize = 1_024;
@@ -22,11 +26,12 @@ const MAX_LOG_CHARS: usize = 1_024;
 const PRELUDE: &str = r#"
 (function () {
   const unavailable = function () {
-    throw new Error("Date and Math.random are disabled; use deterministic engine data");
+    throw new Error("Date, Math.random, and performance are disabled; use deterministic engine data");
   };
   try {
     Math.random = unavailable;
     globalThis.Date = undefined;
+    globalThis.performance = undefined;
   } catch (_) {}
 
   globalThis.__moni_create_context = function (entity, tick) {
@@ -75,6 +80,11 @@ const PRELUDE: &str = r#"
 pub struct ScriptFailure {
     pub code: String,
     pub message: String,
+    /// 1-based source line of the thrown exception, when the runtime
+    /// reported one (QuickJS attaches `lineNumber`/`columnNumber` to
+    /// `Error` objects).
+    pub line: Option<u32>,
+    pub column: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -119,46 +129,70 @@ impl ScriptHost {
         let log_limit_hit = Rc::new(Cell::new(false));
         let context =
             Context::full(&runtime).map_err(|error| failure("runtime_error", error.to_string()))?;
-        let result = context.with(|ctx| {
-            let command_sink = {
-                let commands = Rc::clone(&commands);
-                let command_limit_hit = Rc::clone(&command_limit_hit);
-                Function::new(ctx.clone(), move |raw: String| {
-                    let mut commands = commands.borrow_mut();
-                    if commands.len() >= MAX_COMMANDS_PER_TICK {
-                        command_limit_hit.set(true);
-                    } else {
-                        commands.push(truncate(raw, MAX_COMMAND_CHARS));
-                    }
+        let result = context.with(
+            |ctx| -> rquickjs::Result<Option<(String, ExceptionLocation)>> {
+                let command_sink = {
+                    let commands = Rc::clone(&commands);
+                    let command_limit_hit = Rc::clone(&command_limit_hit);
+                    Function::new(ctx.clone(), move |raw: String| {
+                        let mut commands = commands.borrow_mut();
+                        if commands.len() >= MAX_COMMANDS_PER_TICK {
+                            command_limit_hit.set(true);
+                        } else {
+                            commands.push(truncate(raw, MAX_COMMAND_CHARS));
+                        }
+                        rquickjs::Result::Ok(())
+                    })
+                }?;
+                let log_sink = {
+                    let logs = Rc::clone(&logs);
+                    let log_limit_hit = Rc::clone(&log_limit_hit);
+                    Function::new(ctx.clone(), move |message: String| {
+                        let mut logs = logs.borrow_mut();
+                        if logs.len() >= MAX_LOGS_PER_TICK {
+                            log_limit_hit.set(true);
+                        } else {
+                            logs.push(truncate(message, MAX_LOG_CHARS));
+                        }
+                        rquickjs::Result::Ok(())
+                    })
+                }?;
+                ctx.globals().set("__moni_command", command_sink)?;
+                ctx.globals().set("__moni_log", log_sink)?;
+                let outcome = (|| {
+                    ctx.eval::<(), _>(PRELUDE)?;
+                    ctx.eval::<(), _>(source)?;
                     rquickjs::Result::Ok(())
-                })
-            }?;
-            let log_sink = {
-                let logs = Rc::clone(&logs);
-                let log_limit_hit = Rc::clone(&log_limit_hit);
-                Function::new(ctx.clone(), move |message: String| {
-                    let mut logs = logs.borrow_mut();
-                    if logs.len() >= MAX_LOGS_PER_TICK {
-                        log_limit_hit.set(true);
-                    } else {
-                        logs.push(truncate(message, MAX_LOG_CHARS));
+                })();
+                Ok(match outcome {
+                    Ok(()) => None,
+                    Err(error) => {
+                        let location = caught_exception_location(&ctx);
+                        Some((error.to_string(), location))
                     }
-                    rquickjs::Result::Ok(())
                 })
-            }?;
-            ctx.globals().set("__moni_command", command_sink)?;
-            ctx.globals().set("__moni_log", log_sink)?;
-            ctx.eval::<(), _>(PRELUDE)?;
-            ctx.eval::<(), _>(source)?;
-            rquickjs::Result::Ok(())
-        });
-        if let Err(error) = result {
+            },
+        );
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            // Host setup failures (sink construction, global binding) carry
+            // no pending JS exception; they take the plain failure path.
+            Err(error) => {
+                let code = if started.elapsed() >= SCRIPT_TIME_LIMIT {
+                    "script_timeout"
+                } else {
+                    "script_error"
+                };
+                return Err(failure(code, error.to_string()));
+            }
+        };
+        if let Some((message, location)) = outcome {
             let code = if started.elapsed() >= SCRIPT_TIME_LIMIT {
                 "script_timeout"
             } else {
                 "script_error"
             };
-            return Err(failure(code, error.to_string()));
+            return Err(failure_at(code, message, location));
         }
 
         Ok(Self {
@@ -197,21 +231,30 @@ impl ScriptHost {
         let started = Instant::now();
         self.deadline.set(started + SCRIPT_TIME_LIMIT);
         let result = self.context.with(|ctx| {
-            let entity_view = entity_to_js(&ctx, entity)?;
-            let create_context: Function = ctx.globals().get("__moni_create_context")?;
-            let script_context: Object = create_context.call((entity_view, tick as f64))?;
-            let on_tick: Function = ctx.globals().get("onTick")?;
-            on_tick.call::<_, ()>((script_context, dt))?;
-            rquickjs::Result::Ok(())
+            let outcome = (|| {
+                let entity_view = entity_to_js(&ctx, entity)?;
+                let create_context: Function = ctx.globals().get("__moni_create_context")?;
+                let script_context: Object = create_context.call((entity_view, tick as f64))?;
+                let on_tick: Function = ctx.globals().get("onTick")?;
+                on_tick.call::<_, ()>((script_context, dt))?;
+                rquickjs::Result::Ok(())
+            })();
+            match outcome {
+                Ok(()) => None,
+                Err(error) => {
+                    let location = caught_exception_location(&ctx);
+                    Some((error.to_string(), location))
+                }
+            }
         });
 
-        if let Err(error) = result {
+        if let Some((message, location)) = result {
             let code = if started.elapsed() >= SCRIPT_TIME_LIMIT {
                 "script_timeout"
             } else {
                 "script_error"
             };
-            return Err(failure(code, error.to_string()));
+            return Err(failure_at(code, message, location));
         }
         if self.command_limit_hit.get() {
             return Err(failure(
@@ -322,5 +365,70 @@ fn failure(code: &str, message: String) -> ScriptFailure {
     ScriptFailure {
         code: code.to_string(),
         message,
+        line: None,
+        column: None,
+    }
+}
+
+/// Message and location of a thrown JS exception, extracted through
+/// `ctx.catch()` from the pending QuickJS error object: `message()` reads
+/// the real error text (the `rquickjs::Error` display is a placeholder) and
+/// the `lineNumber`/`columnNumber` pair comes from the first stack frame.
+#[derive(Debug, Default)]
+pub struct ExceptionLocation {
+    pub message: Option<String>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+}
+
+fn caught_exception_location(ctx: &rquickjs::Ctx) -> ExceptionLocation {
+    let caught = ctx.catch();
+    let Some(object) = caught.as_object() else {
+        return ExceptionLocation::default();
+    };
+    let exception = rquickjs::Exception::from_object(object.clone());
+    let message = exception.as_ref().and_then(|exception| exception.message());
+    let stack = exception.as_ref().and_then(|exception| exception.stack());
+    let (line, column) = stack
+        .as_deref()
+        .map(stack_frame_location)
+        .unwrap_or((None, None));
+    ExceptionLocation {
+        message,
+        line,
+        column,
+    }
+}
+
+/// Extracts the line/column of the first QuickJS stack frame. Frames look
+/// like `at name (<file>:<line>:<column>)` or `at <file>:<line>:<column>`.
+fn stack_frame_location(stack: &str) -> (Option<u32>, Option<u32>) {
+    for line in stack.lines() {
+        let Some(rest) = line.trim().strip_prefix("at ") else {
+            continue;
+        };
+        let location = if let Some(open) = rest.rfind('(') {
+            rest[open + 1..rest.len().saturating_sub(1)].trim_end_matches(')')
+        } else {
+            rest
+        };
+        let parts: Vec<&str> = location.rsplitn(3, ':').collect();
+        if let [column, line, ..] = parts[..]
+            && let (Ok(column), Ok(line)) = (column.parse::<u32>(), line.parse::<u32>())
+        {
+            return (Some(line), Some(column));
+        }
+    }
+    (None, None)
+}
+
+fn failure_at(code: &str, message: String, location: ExceptionLocation) -> ScriptFailure {
+    ScriptFailure {
+        code: code.to_string(),
+        // The exception's own message is authoritative; fall back to the
+        // rquickjs error display when the caught value is not an Error.
+        message: location.message.unwrap_or(message),
+        line: location.line,
+        column: location.column,
     }
 }

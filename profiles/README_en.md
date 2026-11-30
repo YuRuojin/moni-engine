@@ -11,7 +11,7 @@
 - **Patch**: replaces settings or inserts plugins by declaration identity without modifying bundle source.
 - **Launch adapter**: resolves a named profile and starts the host rather than implementing a separate hardcoded feature composition.
 
-Current static compositions are `minimal`, `default`, `editor`, `headless`, and `serve` (the agent/CLI control path, wiring `core.simulation`); `base`, `player`, and `server` remain future directions. Headless initializes no window, GPU, QuickJS, or FBX provider instead of maintaining another engine. See [`sdk/profiles_en.md`](../sdk/profiles_en.md) for the contract.
+Current static compositions are `minimal`, `default`, `editor`, `headless`, and `serve` (the agent/CLI control path, wiring `core.scripting` and `core.simulation`; `core.simulation` declares a required dependency on `core.scripting`, so disabling the scripting provider makes any composition containing the simulation provider fail resolution). Bundles, named profiles, and patch layers (including the editor's `editor-tools` tool plugins and render config) are defined in [`profiles.json`](profiles.json) in this directory; `crates/moni-core` embeds the file with `include_str!` at build time and resolves from it. Changing the composition means editing the data file and the composition root's static manifest table. `base`, `player`, and `server` remain future directions. Headless initializes no window, GPU, QuickJS, or FBX provider instead of maintaining another engine. See [`sdk/profiles_en.md`](../sdk/profiles_en.md) for the contract.
 
 ## Ordered overrides
 
@@ -25,11 +25,11 @@ Profiles compose capabilities without calling concrete providers directly. Every
 
 ## Performance and stability
 
-- Unselected plugins are excluded from the effective tree and instantiation. Cargo features, link-time binary pruning, and package pruning remain unimplemented.
-- `player` excludes the editor, Hub, and source-asset importers; `headless` does not initialize windows or GPUs.
+- Unselected plugins are excluded from the effective tree and instantiation. Cargo features and link-time pruning are not used for the engine tree; the player binary excludes the editor and MCP server through Cargo features (see [`src/README.md`](../src/README_en.md)).
+- An exported game uses the project's declared profile: `build.json` carries the resolved composition and the player instantiates from it. A dedicated `player` bundle remains a future direction.
 - Configuration overrides cannot bypass permission, dependency, or compatibility validation.
 - Measure startup, memory, binary size, and shutdown cleanup for every profile, and identify the declaration layer responsible for a patch failure.
 
 ## Current limitations
 
-Static manifests, target filtering, dependency resolution, minimal/default/headless/editor bundles, ordered enable/disable patches, effective-tree export, and runtime instantiation pruning exist. External manifest loading, dynamic registries, project profile files, link-time pruning, and server compositions remain unimplemented.
+Static manifests, target filtering, dependency resolution, minimal/default/headless/editor/serve bundles, ordered enable/disable patches, effective-tree export, and runtime instantiation pruning exist, together with project profiles (`game.mngp`'s `profile`, `plugins`, and `patches` share one path with the CLI's `--plugin-config`). External manifest loading, dynamic registries, link-time pruning, a dedicated `player` bundle, and server compositions remain unimplemented.

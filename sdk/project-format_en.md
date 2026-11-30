@@ -11,12 +11,19 @@
   "format": "moni-game-project",
   "version": 1,
   "name": "my-game",
-  "engine": "0.1.0",
+  "engine": "0.2.0",
   "profile": "default",
   "scene": "scenes/main.mnsc",
   "plugins": [],
   "patches": [],
-  "dependencies": {}
+  "dependencies": {},
+  "build": {
+    "targets": ["windows-x86_64"],
+    "configuration": "release",
+    "product": { "name": "My Game", "version": "0.1.0", "publisher": "CN=Moni" },
+    "content": { "include": ["scenes/**", "scripts/**", "assets/**"], "exclude": [] },
+    "installer": "msix"
+  }
 }
 ```
 
@@ -25,6 +32,7 @@
 - `profile` names a static profile; `plugins` adds explicit plugins and `patches` applies ordered enable/disable overrides.
 - `scene` must be project-relative; absolute paths and `..` are rejected.
 - `dependencies` stores direct project dependencies and versions; the current template is empty.
+- `build` holds export settings. Every field has a default: targets, configuration, product name/version/publisher/icon, content include and exclude globs, installer form (`msix` or `none`), and the update address. Field semantics and defaults are in [build_en.md](build_en.md).
 
 ## `moni.lock`
 
@@ -43,14 +51,16 @@ The lockfile contains:
 moni new my-game
 cd my-game
 moni run
+moni compile
+moni build
 moni doctor
 moni editor
 moni profile dump
 ```
 
-`moni new` copies `templates/minimal-game/`, sets the project name, writes the lockfile, and initializes an independent Git repository. `moni run` installs locked npm dependencies with `npm ci` when needed, builds TypeScript, and starts the client with the project's profile and `.mnsc` scene.
+`moni new` copies `templates/minimal-game/`, pins `engine` to the running engine version, sets the project name, writes the lockfile, and initializes an independent Git repository. `moni run` compiles `scripts/**.ts` to `build/**.js` with the embedded TypeScript compiler (no npm needed), then starts the client with the project's profile and `.mnsc` scene. `moni build` exports the portable game and installer; see [build_en.md](build_en.md).
 
-`run` currently finds templates in the engine installation or source directory. Release distribution must ship templates with the engine rather than relying on a development-machine source path.
+`moni new` prefers the `templates/minimal-game/` next to its executable (a `moni dist` distribution ships it) and falls back to the source-tree template in development builds. Besides the project, scene, profile, and lockfile, `moni doctor` checks export prerequisites (player template, icon file, Windows SDK tools, signing configuration) and reports them in a structured `export` block; missing items never block non-export use.
 
 ## The project in the editor
 

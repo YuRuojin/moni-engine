@@ -83,16 +83,13 @@ npm run test:compat
 npm run test:soak
 ```
 
-`test:compat` covers manifest/API contracts, profile order, headless/minimal, permission denial, scene migration, corrupt FBX process isolation, and identical pixels across two golden captures. `test:soak` runs 1200 frames by default and samples process working set on Windows; raw output is `target/testing/soak-report.json`.
+`test:compat` covers manifest/API contracts, profile order, headless/minimal, permission denial, scene migration, corrupt FBX process isolation, and identical pixels across two golden captures. `test:soak` builds the release binary first and then runs 1200 frames by default, sampling the process working set on Windows every 250 ms; every pass condition is mandatory—the exit code, at least 4 samples, growth within 16 MiB and within 25%—so insufficient sampling (`MONI_SOAK_MEMORY=0` or non-Windows) fails the gate; raw output is `target/testing/soak-report.json`.
 
 Golden captures use raw RGBA pixels and JSON metadata, without a cross-GPU tolerance map. Corrupt-input checks are fixed smoke cases rather than continuous fuzzing. The 1200-frame run is a stability smoke test, not long-run release certification.
 
 ## CI gate
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs two jobs on push and pull requests to main:
-
-- ubuntu full gate: `cargo fmt --all --check`, `cargo test --workspace`, `npm ci` + `npm run check`, `cargo build`, the display-free subset of the compatibility checks (capabilities contract, default profile dependency order, headless/minimal forbidden-provider guard, scene v2 round-trip, corrupt-input process isolation, fuzz smoke), and a windowless template E2E (`new` → `doctor` → in-project TypeScript build → scene round-trip → `headless`).
-- windows test parity: `cargo test --workspace`. The primary development platform is Windows, so CI mirrors it for compile/test parity without duplicating the npm gate.
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs two jobs on push and pull requests to main, each executing `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the player feature-isolation check (`moni-player --no-default-features` links no swc), `npm ci` + `npm run check`, `cargo build`, the display-free subset of the compatibility checks ([`testing/compat-headless.cjs`](compat-headless.cjs): capabilities contract, default profile dependency order, headless/minimal forbidden-provider guard, scene v2 round-trip, corrupt-input process isolation, fuzz smoke), and a windowless template E2E (`new` → `doctor` → `moni compile` → scene round-trip → `headless`). Rust build artifacts are cached with rust-cache. The Windows job runs the same display-free gate.
 
 GitHub-hosted runners have no display or GPU: permission denial (the winit event loop is created before the permission check fires) and golden rendering (opens the editor viewer window) cannot run there, so the full `npm run test:compat` and `test:soak` remain acceptance gates on local GPU machines.
 

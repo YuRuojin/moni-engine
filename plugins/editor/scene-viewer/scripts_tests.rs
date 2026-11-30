@@ -1,14 +1,17 @@
-//! Tests for the tsc diagnostic parser, the raw-output tail, and the
+//! Tests for the compiler-diagnostic conversion, the raw-output tail, and the
 //! diagnostic-file -> entity mapping. Pure functions only; no build is
-//! spawned here.
+//! started here.
 
 use std::collections::BTreeMap;
 
 use serde_json::json;
 
 use moni_core::engine::{Entity, ScriptState, Transform, World};
+use moni_core::scripting::{ScriptCompileError, ScriptDiagnostic as CompilerDiagnostic};
 
-use super::{OUTPUT_TAIL_CHARS, find_entity_by_script_source, output_tail, parse_ts_diagnostics};
+use super::{
+    OUTPUT_TAIL_CHARS, diagnostics_from_compile_error, find_entity_by_script_source, output_tail,
+};
 
 fn entity(id: u64, source_path: Option<&str>, source: Option<&str>) -> (u64, Entity) {
     (
@@ -41,51 +44,47 @@ fn world_with(entities: Vec<(u64, Entity)>) -> World {
 }
 
 #[test]
-fn parser_reads_plain_tsc_lines_and_ignores_the_rest() {
-    let output = "\
-scripts/player.ts(12,5): error TS2322: Type 'number' is not assignable to type 'string'.
-scripts/enemy.ts(3,1): warning TS6133: 'speed' is declared but its value is never read.
-C:/projects/game/scripts/deep/nested.ts(40,9): error TS2551: Property 'postion' does not exist. Did you mean 'position'?
-error TS18003: No inputs were found in config file 'tsconfig.json'.
-npm notice run build finished
-Found 2 errors.
-    at createDiagnostics (node:internal)
-";
-    let diagnostics = parse_ts_diagnostics(output);
-    assert_eq!(diagnostics.len(), 3, "only path-position lines parse");
+fn compiler_diagnostics_keep_the_panel_shape() {
+    let syntax = ScriptCompileError::Syntax(vec![
+        CompilerDiagnostic {
+            path: "scripts/player.ts".to_string(),
+            line: 12,
+            column: 5,
+            message: "Type 'number' is not assignable to type 'string'.".to_string(),
+        },
+        CompilerDiagnostic {
+            path: "scripts/enemy.ts".to_string(),
+            line: 3,
+            column: 1,
+            message: "unexpected token".to_string(),
+        },
+    ]);
+    let diagnostics = diagnostics_from_compile_error(&syntax);
+    assert_eq!(diagnostics.len(), 2, "every syntax error reaches the panel");
     assert_eq!(diagnostics[0].file, "scripts/player.ts");
     assert_eq!(diagnostics[0].line, 12);
     assert_eq!(diagnostics[0].col, 5);
-    assert_eq!(diagnostics[0].code, "TS2322");
+    assert_eq!(diagnostics[0].code, "SWC");
     assert_eq!(
         diagnostics[0].message,
         "Type 'number' is not assignable to type 'string'."
     );
-    assert_eq!(diagnostics[1].code, "TS6133");
-    assert_eq!(
-        diagnostics[2].file,
-        "C:/projects/game/scripts/deep/nested.ts"
-    );
-}
 
-#[test]
-fn parser_is_lenient_about_noise_and_separators() {
-    assert!(parse_ts_diagnostics("").is_empty());
-    assert!(parse_ts_diagnostics("garbage line").is_empty());
-    assert!(parse_ts_diagnostics("file.ts(nocolon): error TS1: x").is_empty());
-    assert!(parse_ts_diagnostics("file.ts(abc,1): error TS1: x").is_empty());
-    assert!(parse_ts_diagnostics("file.ts(1,1): notice TS1: x").is_empty());
-    assert!(parse_ts_diagnostics("file.ts(1,1): error BAD1: x").is_empty());
-    // Windows separators pass through unchanged into the file field; suffix
-    // matching normalizes them later.
-    let diagnostics = parse_ts_diagnostics("scripts\\main.ts(1,1): error TS1005: ';' expected.");
+    let module = ScriptCompileError::ModuleSyntax(CompilerDiagnostic {
+        path: "scripts/main.ts".to_string(),
+        line: 2,
+        column: 9,
+        message: "module syntax is not available".to_string(),
+    });
+    let diagnostics = diagnostics_from_compile_error(&module);
     assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].file, "scripts\\main.ts");
-    // Multi-line pretty output cannot be parsed; only the first line of a
-    // wrapped diagnostic matches, continuations are ignored.
-    let pretty =
-        "scripts/main.ts(1,1): error TS2322: Type 'number' is not\n  assignable to type 'string'.";
-    assert_eq!(parse_ts_diagnostics(pretty).len(), 1);
+    assert_eq!(diagnostics[0].line, 2);
+
+    let internal = ScriptCompileError::Internal("compiler exploded".to_string());
+    let diagnostics = diagnostics_from_compile_error(&internal);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].file, "(compiler)");
+    assert_eq!(diagnostics[0].message, "compiler exploded");
 }
 
 #[test]

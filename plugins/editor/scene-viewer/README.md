@@ -6,7 +6,7 @@
 
 ## 项目模式
 
-- 项目检测：`moni editor` 在含 `game.mngp` 的目录运行时自动采用该工程；`--project PATH` 打开其他目录的工程，并把进程工作目录**全局**切换到工程根——此后所有 workspace 相对路径（文档、资产、脚本、存档）都解析到工程根内。在工程目录内运行不需要 chdir。编辑器不提供 `--profile` 覆盖，工程声明的 profile 始终是基础。
+- 项目检测：`moni editor` 在含 `game.mngp` 的目录运行时自动采用该工程；`--project PATH` 打开其他目录的工程，并把该目录安装为会话的内容来源与用户数据来源——此后所有相对路径（文档、资产、脚本、存档）都解析到工程根内，进程工作目录保持不变。面板内打开其他工程同样替换会话的内容来源，失败时恢复原来的来源。编辑器不提供 `--profile` 覆盖，工程声明的 profile 始终是基础。
 - profile 合并：工程的 patches/config 先应用，随后编辑器强制启用自己的工具插件（`core.render`、`core.editor`、`core.simulation`、`core.fbx`，覆盖工程对工具插件的停用补丁），最后追加渲染配置补丁（`collectGpuTimestamps` 与 `hotReload`；键级合并，后写覆盖）。检测与合并逻辑在组合根 `src/main.rs` 的 `resolve_editor_launch`，含单元测试。
 - 默认场景：工程的主场景（`game.mngp` 的 `scene` 字段）；`--scene` 仍然覆盖默认值。无工程时保持 workspace 模式（`editor` profile + 基准场景）。
 - 项目面板（`ui_egui.rs`）：显示当前工程名称/profile/根路径（无工程时显示 "no project — workspace mode"）；"Open project..."（路径输入框）与 "New project..."（经 `project.rs::spawn_new_project` 以子进程运行 `moni new <path>`，复用 cook 导入器的超时/状态模式）打开工程；最近工程列表持久在用户配置目录 `%APPDATA%`（Windows）/ `$HOME`（unix）→ `.moni/editor-recent.json`（上限 10 条，路径去重移到队首）。打开流程：验证 `game.mngp` 与主场景文件 → chdir → 经文档的 `open_scene` 守卫路径重建文档状态（历史、选择与脏锚点复位）；只有完全成功的打开才记入最近列表。
@@ -19,7 +19,7 @@
 - Inspector：名称、Transform（拖拽值按 change-commit 应用）、附加动态组件按注册 schema 驱动字段（数字范围、枚举下拉、颜色/路径/字符串文本、对象 JSON），组件添加（值按 schema 默认预填）与移除；替换组件即重新附加新值。
 - 撤销/重做（Ctrl+Z / Ctrl+Y 及带深度的按钮）、脏标记、保存（Ctrl+S）与另存为。
 - 资产浏览器：扁平分类列出工作区的场景（`.mnsc`）、模型（`.fbx`/`.mnec`）和脚本（`.js`/`.ts`），最多下探 3 层目录、上限 500 条，跳过 `target/`、`node_modules/`、`.git/` 与 `examples/dist/`；列表按会话 revision 缓存（播放期间不重扫），Refresh 按钮强制重扫。场景条目 Open、模型条目 Spawn（生成带 FBX 组件的实体，`.mnec` cooked 源与 `.fbx` 一样通过 `Model3d` 校验）、脚本条目 Attach to selected（读取文件内容附加到选中实体，读取前做大小上限检查，引擎的 `script_too_large` 仍是权威校验）。
-- Scripts 面板（`scripts.rs`）：Build 按钮在工程/workspace 根运行 `npm run build -- --pretty false`（Windows 用 `npm.cmd`），stdout+stderr 在工作线程捕获，构建期间 UI 不阻塞；上限 120 秒超时杀掉挂起的构建。输出解析为结构化诊断列表 `{file, line, col, code, message}`（宽松匹配 `path(line,col): error TSxxxx: message`，不匹配的行忽略）；每条诊断在存在"脚本源引用该文件"的实体时提供 Locate（按路径后缀双向匹配 `ScriptState.source_path`/path 形态的 inline source，命中最小实体 id 并调用 `document.select`，从不把文件附加到实体），无对应实体的错误不可点击。面板同时显示有界的原始输出尾部（4000 字符、按行对齐）。构建失败不致命；引擎在场景加载时读取并校验路径形式的脚本（`scene::load_script`），因此失败的构建也会以 "could not read scene script" 阻塞场景加载——面板状态说明这层关系。
+- Scripts 面板（`scripts.rs`）：Build 按钮通过会话的 `script.compiler` 服务在工作线程把 `scripts/**.ts` 编译到 `build/**.js`（不需要 npm），构建期间 UI 不阻塞；当前 profile 没有编译器服务时面板说明缺少 `core.scripting`。诊断来自编译器并带文件、行、列（`{file, line, col, code, message}`，`code` 为 `SWC`）；每条诊断在存在"脚本源引用该文件"的实体时提供 Locate（按路径后缀双向匹配 `ScriptState.source_path`/path 形态的 inline source，命中最小实体 id 并调用 `document.select`，从不把文件附加到实体），无对应实体的错误不可点击。面板同时显示有界的输出尾部（4000 字符、按行对齐）。构建失败不致命；引擎在场景加载时读取并校验路径形式的脚本，因此失败的构建也会以 "could not read scene script" 阻塞场景加载——面板状态说明这层关系。
 
 ## 视口编辑
 

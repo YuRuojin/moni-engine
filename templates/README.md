@@ -28,4 +28,4 @@
 
 ## 当前限制
 
-`minimal-game/` 已是可复制模板，包含 `.mngp`、`.mnsc`、TypeScript 源码、npm 构建、Git 忽略规则和双语说明。`moni new` 会复制模板、生成 `moni.lock` 并初始化独立 Git 仓库；格式契约见 [`sdk/project-format.md`](../sdk/project-format.md)。正式发布时仍需将模板随引擎安装包分发。
+`minimal-game/` 已是可复制模板，包含 `game.mngp`（含 `build` 导出配置）、`moni.lock`、`.mnsc` 场景、TypeScript 源码、编辑用 `tsconfig.json`、`engine-api.d.ts`、Git 忽略规则和双语说明；不再包含 `package.json` 或 npm 构建，TypeScript 由引擎内嵌编译器处理。`moni new` 会复制模板、固定引擎版本、生成 `moni.lock` 并初始化独立 Git 仓库；格式契约见 [`sdk/project-format.md`](../sdk/project-format.md)，导出配置见 [`sdk/build.md`](../sdk/build.md)。`moni dist` 把模板打包进引擎分发，安装后的引擎从可执行文件旁读取模板。

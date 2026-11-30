@@ -1,16 +1,19 @@
 {
-  "name": "moni-engine-scripts",
+  "name": "moni-scripts",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "build": "tsc -p examples/tsconfig.json",
     "check": "tsc -p examples/tsconfig.json --noEmit",
+    "verify": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && npm run check",
     "demo": "npm run build && cargo run -- client",
     "demo:3d": "npm run build && cargo run -- client --scene 3d",
     "editor": "npm run build && cargo run -- editor",
     "benchmark": "npm run build && node testing/run-benchmarks.cjs",
     "test:compat": "npm run build && cargo build && node testing/plugin-compat.cjs",
-    "test:soak": "npm run build && cargo build && node testing/soak.cjs"
+    "test:soak": "npm run build && node testing/soak.cjs",
+    "test:e2e": "cargo build && node testing/template-e2e.cjs",
+    "test:export": "cargo test --test export_e2e"
   },
   "devDependencies": {
     "typescript": "5.9.3"

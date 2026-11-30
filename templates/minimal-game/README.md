@@ -2,7 +2,7 @@
 
 中文 | [English](README_en.md)
 
-这是由 `moni new` 复制的独立游戏仓库模板。`game.mngp` 保存引擎版本、默认 profile、场景和依赖；`moni.lock` 由 `moni new` 根据实际插件树生成。
+这是由 `moni new` 复制的独立游戏仓库模板。`game.mngp` 保存引擎版本、默认 profile、场景、依赖和导出配置；`moni.lock` 由 `moni new` 根据实际插件树生成。仓库不引用引擎源码路径。
 
 ## 开发
 
@@ -10,15 +10,23 @@
 moni run
 ```
 
-`moni run` 会执行项目的 TypeScript 构建并打开默认客户端。首次运行需要安装项目依赖；也可以手动执行：
+`moni run` 使用引擎自带的 TypeScript 编译器把 `scripts/` 中的源码编译到 `build/`，然后打开客户端窗口。运行游戏不需要 Node.js 或 npm。
+
+场景位于 `scenes/main.mnsc`，脚本位于 `scripts/main.ts`。编译输出 `build/`、导出目录 `dist/` 和编辑器使用的 `.moni/` 不纳入 Git。
+
+## 导出
 
 ```bash
-npm install
-npm run build
-moni run
+moni build
 ```
 
-场景位于 `scenes/main.mnsc`，脚本位于 `scripts/main.ts`。构建输出 `build/` 和 `node_modules/` 不纳入 Git。引擎安装和项目源码分离，不需要修改引擎仓库。
+`moni build` 产出 `dist/<工程名>-<版本>-windows-x86_64/`：玩家程序、`content.zip` 内容包和 `build.json` 清单。`game.mngp` 的 `build` 段设置产品名称、版本、图标、包含的内容和安装包形式；`build.installer` 为 `msix` 时同时生成 MSIX 安装包。
+
+导出的玩家程序离开本目录后也能独立运行，内容只从内容包读取：
+
+```bash
+dist/<工程名>-<版本>-windows-x86_64/<工程名>.exe
+```
 
 ## 检查
 

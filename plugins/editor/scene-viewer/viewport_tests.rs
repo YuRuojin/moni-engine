@@ -460,7 +460,9 @@ fn sprite_gizmo_length_is_constant_in_sprite_space() {
     // length is the constant by construction — a resize scales the screen
     // mapping, not the sprite-space length.
     assert_eq!(GIZMO_SPRITE_AXIS_LENGTH, 48.0);
-    assert!(GIZMO_MODEL_AXIS_LENGTH > 0.0);
+    // The model-space gizmo length must stay positive; checked at compile
+    // time because the constant is fixed at definition.
+    const _: () = assert!(GIZMO_MODEL_AXIS_LENGTH > 0.0);
 }
 
 #[test]

@@ -3,35 +3,100 @@ members = [
     "crates/moni-core",
     "plugins/assets",
     "plugins/editor/scene-viewer",
+    "plugins/platforms/windows",
     "plugins/rendering/wgpu",
     "plugins/scripting/quickjs",
+    "tools/build",
 ]
 resolver = "2"
 
+# The player binary is built with these profiles; the development tool keeps
+# the default profiles. `player` is the shipping configuration, `player-dev`
+# is the same code without link-time optimisation for quick iterations.
+# Distribution builds pass `--remap-path-prefix` through RUSTFLAGS so the
+# binary carries no developer machine paths (see tools/dist).
+[profile.player]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+strip = "none"
+
+[profile.player-dev]
+inherits = "release"
+debug = 1
+
+[workspace.package]
+rust-version = "1.95"
+version = "0.2.0"
+
 [package]
-name = "moni-engine"
-version = "0.1.0"
+name = "moni"
+version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 description = "An agent-controllable 2D and 3D game engine with Rust and TypeScript"
 
-# The root package is the composition root: its binary is the only place that
-# names concrete plugin types or wires implementations into core traits.
+# The composition root: the library and the development tool wire concrete
+# plugins into core traits; nothing outside this crate does.
+[lib]
+name = "moni"
+path = "src/lib.rs"
+
 [[bin]]
-name = "moni-engine"
+name = "moni"
 path = "src/main.rs"
+
+# The shipped player: reads build.json and content.zip next to itself. In
+# release builds it belongs to the Windows GUI subsystem, so launching it
+# from Explorer opens no console window; `--console` attaches to a parent
+# console for diagnostics.
+[[bin]]
+name = "moni-player"
+path = "src/player.rs"
+
+[features]
+default = ["build", "editor", "mcp", "developer-tools"]
+# `moni build` (export, packaging, signing).
+build = ["dep:moni-build", "dep:moni-platform-windows", "dep:zip", "moni-script/compile"]
+# The scene editor and its egui frontend. The player builds without it.
+editor = ["dep:moni-editor", "moni-render/editor-ui", "moni-script/compile"]
+# The MCP stdio server (tokio and rmcp stay inside this feature).
+mcp = ["dep:rmcp", "dep:tokio"]
+# The windowed development client, benchmarking, fuzzing, and the demo.
+developer-tools = ["moni-script/compile"]
 
 [dependencies]
 anyhow = "1"
 moni-assets = { path = "plugins/assets" }
+# `moni build` dependencies: optional so the player links neither.
+moni-build = { path = "tools/build", optional = true }
 moni-core = { path = "crates/moni-core" }
-moni-editor = { path = "plugins/editor/scene-viewer" }
+moni-editor = { path = "plugins/editor/scene-viewer", optional = true }
+moni-platform-windows = { path = "plugins/platforms/windows", optional = true }
 moni-render = { path = "plugins/rendering/wgpu" }
-moni-script = { path = "plugins/scripting/quickjs" }
+# The shipped player only needs the script runtime; the TypeScript compiler
+# (swc) is enabled by the development, editor, and build features.
+moni-script = { path = "plugins/scripting/quickjs", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Engine distribution zips (`moni dist`, `moni engine install`).
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 winit = "0.30"
+# Console attachment and message boxes for the GUI-subsystem player.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 # MCP stdio server. rmcp is async-first (tokio); the async scope stays inside
 # the mcp module and never reaches engine code, which stays single-threaded.
 # Pinned exactly: the MCP SDK surface is still moving between minor versions.
-rmcp = { version = "=3.11.0", features = ["server", "transport-io"] }
-tokio = { version = "1", features = ["rt", "macros", "io-std", "sync", "time"] }
+rmcp = { version = "=3.11.0", features = ["server", "transport-io"], optional = true }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "sync", "time"], optional = true }

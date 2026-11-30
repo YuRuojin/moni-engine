@@ -12,8 +12,9 @@
 - Profile tools: select bundles, apply ordered patches, and export or inspect the final effective plugin tree.
 - Distribution metadata: origins, signatures, hashes, third-party notices, and compatible targets.
 - Automation CLI: structured plugin, service, and profile operations equivalent to UI operations for developers and agents.
+- Build execution: [`build/`](build/README_en.md) (crate `moni-build`) runs export plans: staging directory, step dispatch, content pack, `build.json`, size limit, and the atomic move. The contract types live in [`crates/moni-core/src/build.rs`](../crates/moni-core/src/build.rs), and the full description is in [`sdk/build.md`](../sdk/build_en.md).
 
-Named profiles and bundles belong to [`profiles/`](../profiles/README_en.md), game export to [`plugins/platforms/`](../plugins/platforms/README_en.md), plugin interfaces and permissions to [`sdk/`](../sdk/README_en.md), and editor UI to [`plugins/editor/`](../plugins/editor/README_en.md).
+Named profiles and bundles belong to [`profiles/`](../profiles/README_en.md), game export to [`plugins/platforms/`](../plugins/platforms/README_en.md), the full build-contract description to [`sdk/build.md`](../sdk/build_en.md), plugin interfaces and permissions to [`sdk/`](../sdk/README_en.md), and editor UI to [`plugins/editor/`](../plugins/editor/README_en.md).
 
 ## Dependencies and trust
 
@@ -28,4 +29,4 @@ Direct project dependencies and transitive plugin dependencies form a determinis
 
 ## Current limitations
 
-`new`, `run`, `doctor`, and project-aware `profile dump` now support template copying, Git initialization, lockfile generation/validation/update/backup/rollback, permission-diff acceptance, and project TypeScript builds. A Hub, engine installer, plugin registry client, external dependency installation, and general project upgrades remain unimplemented.
+`new`, `run`, `doctor`, `build`, `dist`, `engine install/verify`, and project-aware `profile dump` cover template copying, Git initialization, lockfile generation/validation/update/backup/rollback, permission-diff acceptance, embedded TypeScript compilation, Windows export and installers, and engine distribution with per-file verification. A graphical Hub, plugin registry client, engine downloads, external dependency installation, and general project upgrades remain unimplemented.

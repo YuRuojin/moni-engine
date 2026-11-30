@@ -2,7 +2,7 @@
 
 中文 | [English](README_en.md)
 
-`.mnec` 是 Moni 当前的最小二进制 cooked mesh。`mod.rs` 提供读取和写入，`moni-engine cook` 将 FBX 转换为该格式。
+`.mnec` 是 Moni 当前的最小二进制 cooked mesh。`mod.rs` 提供读取和写入，`moni cook` 将 FBX 转换为该格式。
 
 ## 格式
 

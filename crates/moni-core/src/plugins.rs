@@ -2,14 +2,17 @@ use std::any::Any;
 
 use serde_json::Value;
 
+use crate::engine::ScriptRuntime;
 use crate::host::{
     Access, CORE_SIMULATION, Plugin, PluginContext, PluginError, PluginOutput, Resource,
-    SystemDescriptor, SystemStage, ThreadAffinity,
+    SCRIPT_RUNTIME_SERVICE, SystemDescriptor, SystemStage, ThreadAffinity,
 };
 
-/// Core-owned simulation glue: drives fixed-step ticks and owns the script
-/// execution permission boundary. It references only core traits — the
-/// scripting implementation is installed by the composition root.
+/// Core-owned simulation plugin: the switch that lets a session advance
+/// logic ticks, plus the fixed tick-rate configuration. Its `LateUpdate`
+/// system closes the tick after every `FixedUpdate` system of every plugin
+/// ran, so no plugin has to name or order another plugin's system. Stopping
+/// it releases every script host through the scripting service.
 pub struct SimulationPlugin {
     tick_rate_override: Option<u32>,
 }
@@ -38,15 +41,12 @@ impl Plugin for SimulationPlugin {
     fn systems(&self) -> Vec<SystemDescriptor> {
         vec![
             SystemDescriptor {
-                id: "core.simulation.fixed_update",
+                id: "core.simulation.late_update",
                 plugin_id: Self::ID,
-                stage: SystemStage::FixedUpdate,
+                stage: SystemStage::LateUpdate,
                 affinity: ThreadAffinity::Logic,
                 after: vec![],
-                access: vec![
-                    Access::write(Resource::World),
-                    Access::write(Resource::Scripts),
-                ],
+                access: vec![Access::write(Resource::World)],
             },
             SystemDescriptor {
                 id: "core.simulation.shutdown",
@@ -88,6 +88,10 @@ impl Plugin for SimulationPlugin {
 
     fn start(&mut self, context: &mut PluginContext) -> Result<(), PluginError> {
         context.require("script.execute")?;
+        // Simulation consumes the scripting service: starting fails without a
+        // registered scripting provider, and the host cascades a removal of
+        // the provider to this plugin.
+        context.service::<Box<dyn ScriptRuntime>>(SCRIPT_RUNTIME_SERVICE)?;
         if let Some(tick_rate) = self.tick_rate_override {
             context.world_mut()?.tick_rate = tick_rate;
         }
@@ -95,7 +99,9 @@ impl Plugin for SimulationPlugin {
     }
 
     fn stop(&mut self, context: &mut PluginContext) {
-        context.shutdown_scripts();
+        if let Err(error) = context.shutdown_scripts() {
+            tracing::error!(%error, "core.simulation could not release script hosts on stop");
+        }
     }
 
     fn execute(
@@ -104,13 +110,13 @@ impl Plugin for SimulationPlugin {
         context: &mut PluginContext,
     ) -> Result<PluginOutput, PluginError> {
         match stage {
-            SystemStage::FixedUpdate => {
+            SystemStage::LateUpdate => {
                 context.require("script.execute")?;
-                context.run_ticks(1)?;
+                context.advance_tick()?;
                 Ok(PluginOutput::None)
             }
             SystemStage::Shutdown => {
-                context.shutdown_scripts();
+                context.shutdown_scripts()?;
                 Ok(PluginOutput::None)
             }
             _ => Ok(PluginOutput::None),

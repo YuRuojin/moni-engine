@@ -1,26 +1,28 @@
-mod benchmark;
-mod bootstrap;
-mod client;
-mod fuzz;
-mod mcp;
-
 use std::env;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::Arc;
 
 use anyhow::{Context as AnyhowContext, bail};
+use moni::bootstrap;
+#[cfg(feature = "build")]
+use moni::build_support;
+#[cfg(feature = "mcp")]
+use moni::mcp;
+#[cfg(feature = "developer-tools")]
+use moni::{benchmark, client, fuzz};
 use moni_assets::{cooked, fbx};
-use moni_core::engine::Engine;
+use moni_core::engine::{Engine, EngineError};
 use moni_core::host::{CORE_RENDER, CORE_SIMULATION};
 use moni_core::profile::{self, Profile};
+use moni_core::protocol::Response;
 use moni_core::{project, protocol, scene, workspace_path};
-use moni_script::QuickJsScriptRuntime;
 use serde_json::{Value, json};
 
 fn main() -> ExitCode {
+    moni::logging::init_console();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -39,62 +41,167 @@ fn main() -> ExitCode {
     }
 }
 
+/// Installs the stderr tracing subscriber. Protocol JSON stays on stdout;
+/// every diagnostic line goes to stderr with crate-target and level.
 fn run() -> anyhow::Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         None | Some("help") | Some("--help") | Some("-h") => print_help(),
-        Some("capabilities") => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&protocol::capabilities())?
-            );
+        Some("--version") | Some("-V") => {
+            println!("moni {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Some("capabilities") => {
+            // The capability dump takes no options; reject everything else so
+            // a mistyped flag fails loudly instead of being ignored.
+            let unexpected = args.next();
+            match unexpected {
+                None => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&protocol::capabilities())?
+                    );
+                    Ok(())
+                }
+                Some(arg) => bail!("unknown capabilities option '{arg}'"),
+            }
+        }
         Some("cook") => cook_mesh(args.collect()),
+        Some("compile") => compile_command(args.collect()),
         Some("new") => project_new(args.collect()),
         Some("run") => project_run(args.collect()),
         Some("doctor") => project_doctor(args.collect()),
-        Some("serve") => serve(),
+        Some("serve") => serve(args.collect()),
+        #[cfg(feature = "mcp")]
         Some("mcp") => mcp::run(args.collect()),
+        #[cfg(not(feature = "mcp"))]
+        Some("mcp") => bail!("this build was compiled without the mcp feature"),
+        #[cfg(feature = "build")]
+        Some("build") => build_support::build_command(args.collect()),
+        #[cfg(not(feature = "build"))]
+        Some("build") => bail!("this build was compiled without the build feature"),
+        #[cfg(feature = "build")]
+        Some("dist") => moni::dist_support::dist_command(args.collect()),
+        #[cfg(not(feature = "build"))]
+        Some("dist") => bail!("this build was compiled without the build feature"),
+        #[cfg(feature = "build")]
+        Some("engine") => engine_command(args.collect()),
+        #[cfg(not(feature = "build"))]
+        Some("engine") => bail!("this build was compiled without the build feature"),
         Some("headless") => headless(args.collect()),
+        #[cfg(feature = "developer-tools")]
         Some("fuzz") => fuzz::run(args.collect()),
+        #[cfg(not(feature = "developer-tools"))]
+        Some("fuzz") => bail!("this build was compiled without the developer-tools feature"),
         Some("profile") => profile_command(args.collect()),
         Some("client") => client::run(args.collect()),
+        #[cfg(feature = "editor")]
         Some("editor") => editor_command(args.collect()),
+        #[cfg(not(feature = "editor"))]
+        Some("editor") => bail!("this build was compiled without the editor feature"),
         Some("scene") => scene_roundtrip(args.collect()),
+        #[cfg(feature = "developer-tools")]
         Some("benchmark") => benchmark::run(args.collect()),
+        #[cfg(not(feature = "developer-tools"))]
+        Some("benchmark") => bail!("this build was compiled without the developer-tools feature"),
+        #[cfg(feature = "developer-tools")]
         Some("demo") => demo(args.collect()),
+        #[cfg(not(feature = "developer-tools"))]
+        Some("demo") => bail!("this build was compiled without the developer-tools feature"),
         Some(command) => bail!("unknown command '{command}'"),
     }
 }
 
 fn print_help() -> anyhow::Result<()> {
     println!(
-        "moni-engine\n\nCommands:\n  cook INPUT [--output PATH] [--isolate]
+        "moni\n\nCommands:\n  --version                 Print the engine version\n  cook INPUT [--output PATH] [--isolate]
                             Convert FBX to a cooked .mnec mesh
-  new PATH                  Create an independent game repository\n  run [--frames N]          Build and run the project in the current directory\n  doctor [--update-lock] [--rollback-lock] [--accept-permissions]
-                            Validate project, scene, profile, and lockfile\n  fuzz [--target cooked|scene|fbx] [--iterations N] [--seed S]
+  new PATH                  Create an independent game repository\n  run [--frames N]          Compile the project and run it in the current directory\n  compile                   Compile the project's TypeScript to build/ without a window\n  doctor [--update-lock] [--rollback-lock] [--accept-permissions]
+                            Validate project, scene, profile, lockfile, and export readiness\n  build [--configuration release|shipping] [--output PATH] [--dry-run] [--json]
+        [--verify] [--sandbox] [--reproducible-check]
+                            Export the portable game and, when configured, an MSIX package\n  dist [--output PATH] [--skip-build]
+                            Assemble an engine distribution zip\n  engine install PACKAGE.zip | engine verify DIRECTORY
+                            Install or verify an engine distribution\n  fuzz [--target cooked|scene|fbx] [--iterations N] [--seed S]
                             Structured in-process parser fuzzing
-  capabilities              Print the machine-readable control schema\n  serve                     Serve NDJSON requests on stdin/stdout\n  mcp [--scene PATH] [--project]\n                            Serve MCP tools over stdio (thin adapter over the\n                            same RuntimeSession command path as serve)\n  headless [--profile NAME] [--scene PATH]\n                            Resolve and inspect a headless profile\n  profile [list|dump] [--profile NAME] [--patch ID=on|off] [--plugin-config ID=JSON]\n                            Inspect profiles and effective plugin trees\n  client [--scene 2d|3d] [--script PATH] [--frames N]\n         [--benchmark --warmup N --output PATH] [--hot-reload]\n                            Open the winit/wgpu client\n  editor [--project PATH] [--scene PATH] [--frames N] [--hot-reload]\n                            Open the editable .mnsc scene editor; uses a\n                            game.mngp project in the working directory\n  scene PATH [--output PATH] [--name NAME]\n                            Migrate and round-trip a .mnsc scene\n  benchmark [--scene 2d|3d] [--script PATH] [--frames N]\n            [--warmup N] [--output PATH]\n                            Measure release simulation ticks\n  demo [--ticks N] [--output PATH] [--snapshot PATH] [--script PATH]\n\nScript workflow:\n  npm install\n  npm run build\n  cargo run -- client\n  cargo run -- client --scene 3d\n  npm run benchmark"
+  capabilities              Print the machine-readable control schema\n  serve                     Serve NDJSON requests on stdin/stdout\n  mcp [--scene PATH] [--project]\n                            Serve MCP tools over stdio (thin adapter over the\n                            same RuntimeSession command path as serve)\n  headless [--profile NAME] [--scene PATH]\n                            Resolve and inspect a headless profile\n  profile [list|dump] [--profile NAME] [--patch ID=on|off] [--plugin-config ID=JSON]\n                            Inspect profiles and effective plugin trees\n  client [--scene 2d|3d] [--frames N]\n         [--benchmark --warmup N --output PATH] [--hot-reload]\n                            Open the winit/wgpu client\n  editor [--project PATH] [--scene PATH] [--frames N] [--hot-reload]\n                            Open the editable .mnsc scene editor; uses a\n                            game.mngp project in the working directory\n  scene PATH [--output PATH] [--name NAME]\n                            Migrate and round-trip a .mnsc scene\n  benchmark [--scene 2d|3d] [--script PATH] [--frames N]\n            [--warmup N] [--output PATH]\n                            Measure release simulation ticks\n  demo [--ticks N] [--output PATH] [--snapshot PATH] [--script PATH]\n\nEngine example workflow:\n  npm install\n  npm run build\n  cargo run -- client\n  cargo run -- client --scene 3d\n  npm run benchmark"
     );
     Ok(())
 }
 
-fn serve() -> anyhow::Result<()> {
+/// Upper bound for one NDJSON request line, so a runaway client cannot make
+/// the server buffer unbounded input.
+const MAX_REQUEST_LINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `moni engine install <zip>` / `moni engine verify <dir>`.
+#[cfg(feature = "build")]
+fn engine_command(args: Vec<String>) -> anyhow::Result<()> {
+    match args.first().map(String::as_str) {
+        Some("install") => moni::dist_support::engine_install(args[1..].to_vec()),
+        Some("verify") => {
+            let directory = args.get(1).ok_or_else(|| {
+                anyhow::anyhow!("engine verify requires an installed engine directory")
+            })?;
+            let report = moni::dist_support::verify_installation(Path::new(directory))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report["ok"] != json!(true) {
+                bail!("the installed engine does not match its manifest");
+            }
+            Ok(())
+        }
+        Some(other) => bail!("unknown engine command '{other}'; use install or verify"),
+        None => bail!("engine requires a command: install <zip> or verify <dir>"),
+    }
+}
+
+/// `moni serve`: the NDJSON control server on stdin/stdout.
+fn serve(args: Vec<String>) -> anyhow::Result<()> {
+    // The NDJSON server takes no options; a stray flag is a caller bug and
+    // must fail loudly instead of being silently ignored.
+    if let Some(unexpected) = args.first() {
+        bail!("unknown serve option '{unexpected}'");
+    }
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     // The agent path runs through the same RuntimeSession as the windowed
     // client and editor: profile resolution, plugin lifecycle, script
-    // runtime, revisions, and event sequencing all apply.
-    let mut session = bootstrap::serve_session()?;
+    // runtime, revisions, and event sequencing all apply. The workspace is
+    // the directory the server was started in.
+    let mut session = bootstrap::serve_session(&bootstrap::Workspace::current()?)?;
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut reader = stdin.lock();
+    loop {
+        let mut line = String::new();
+        let bytes = reader
+            .by_ref()
+            .take(MAX_REQUEST_LINE_BYTES + 1)
+            .read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        // `take` caps the read at the bound; a line that fills it without a
+        // terminating newline has exceeded the limit, and nothing after it
+        // can be resynchronized.
+        if bytes as u64 > MAX_REQUEST_LINE_BYTES && !line.ends_with('\n') {
+            let response = Response::error(
+                Value::Null,
+                EngineError::new(
+                    "request_too_large",
+                    format!("request line exceeds the {MAX_REQUEST_LINE_BYTES}-byte limit"),
+                ),
+                Vec::new(),
+                session.revision(),
+                session.event_seq(),
+            );
+            writeln!(output, "{}", serde_json::to_string(&response)?)?;
+            output.flush()?;
+            break;
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             continue;
         }
-        let (response, quit) = session.handle_line(&line);
+        let (response, quit) = session.handle_line(line);
         writeln!(output, "{}", serde_json::to_string(&response)?)?;
         output.flush()?;
         if quit {
@@ -181,6 +288,26 @@ fn cook_mesh_isolated(input: &str, output: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `moni compile`: compiles the project's TypeScript into `build/` without
+/// opening a window, so scripts are ready for scene loading in headless
+/// tools and agents.
+fn compile_command(args: Vec<String>) -> anyhow::Result<()> {
+    if let Some(unexpected) = args.first() {
+        bail!("unknown compile option '{unexpected}'");
+    }
+    let root = env::current_dir()?;
+    let outputs = compile_project_scripts(&root)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "compiled": outputs.len(),
+            "outputs": outputs,
+        }))?
+    );
+    Ok(())
+}
+
 fn project_new(args: Vec<String>) -> anyhow::Result<()> {
     if args.len() != 1 || args[0].starts_with('-') {
         bail!("new requires exactly one project path");
@@ -217,6 +344,15 @@ fn project_new(args: Vec<String>) -> anyhow::Result<()> {
 fn initialize_project(root: &Path) -> anyhow::Result<()> {
     let template = template_directory()?;
     project::copy_template(&template, root)?;
+    // The template ships a placeholder version; the project is pinned to the
+    // engine that created it, and validation runs once that is written.
+    let manifest_path = root.join("game.mngp");
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+    manifest["engine"] = json!(env!("CARGO_PKG_VERSION"));
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest)? + "\n",
+    )?;
     let mut project = project::GameProject::load(root)?;
     project.name = root
         .file_name()
@@ -224,10 +360,10 @@ fn initialize_project(root: &Path) -> anyhow::Result<()> {
         .unwrap_or("game")
         .to_string();
     fs::write(
-        root.join("game.mngp"),
+        &manifest_path,
         serde_json::to_string_pretty(&project)? + "\n",
     )?;
-    project.write_lockfile(root)?;
+    project.write_lockfile(root, &bootstrap::plugin_registry())?;
     let status = ProcessCommand::new("git")
         .arg("init")
         .current_dir(root)
@@ -272,15 +408,13 @@ fn project_run(args: Vec<String>) -> anyhow::Result<()> {
     }
     let root = env::current_dir()?;
     let project = project::GameProject::load(&root)?;
-    project.check_lockfile(&root)?;
-    if !root.join("node_modules/typescript").is_dir() {
-        run_project_command(&root, "npm", &["ci", "--ignore-scripts"])?;
-    }
-    run_project_command(&root, "npm", &["run", "build"])?;
-    let scene = project.scene_path(&root)?;
+    project.check_lockfile(&root, &bootstrap::plugin_registry())?;
+    // The engine compiles the project's TypeScript itself, so a machine with
+    // the engine needs no Node.js or npm to run a game.
+    let compiled = compile_project_scripts(&root)?;
     let mut client_args = vec![
         "--world".to_string(),
-        scene.to_string_lossy().into_owned(),
+        project.scene.clone(),
         "--profile".to_string(),
         project.profile.clone(),
     ];
@@ -288,10 +422,35 @@ fn project_run(args: Vec<String>) -> anyhow::Result<()> {
         client_args.push("--frames".to_string());
         client_args.push(frames);
     }
+    eprintln!(
+        "{}",
+        json!({ "compiledScripts": compiled.len(), "outputs": compiled })
+    );
     client::run_with_profile(client_args, project.profile()?)
 }
 
+/// Compiles every `scripts/**.ts` of the project into `build/**.js` through
+/// the shared compiler driver, writing through the project's content source.
+fn compile_project_scripts(root: &Path) -> anyhow::Result<Vec<String>> {
+    let workspace = bootstrap::Workspace::at(root)?;
+    let compiled = moni_core::scripting::compile_project_scripts(
+        workspace.content().as_ref(),
+        &moni_script::compile::SwcTypeScriptCompiler,
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(compiled
+        .into_iter()
+        .map(|entry| entry.output)
+        .collect::<Vec<_>>())
+}
+
 fn project_doctor(args: Vec<String>) -> anyhow::Result<()> {
+    let report = project_doctor_in(env::current_dir()?, args)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn project_doctor_in(root: PathBuf, args: Vec<String>) -> anyhow::Result<Value> {
     let mut update_lock = false;
     let mut rollback_lock = false;
     let mut accept_permissions = false;
@@ -303,11 +462,17 @@ fn project_doctor(args: Vec<String>) -> anyhow::Result<()> {
             _ => bail!("unknown doctor option '{arg}'"),
         }
     }
-    let root = env::current_dir()?;
     let project = project::GameProject::load(&root)?;
-    let permission_changes = project.permission_diff(&root)?;
+    // A corrupted lockfile must not block --rollback-lock: the rollback path
+    // exists precisely to restore the backup, while the permission diff
+    // (which parses the current lockfile) only matters for the other modes.
+    let permission_changes = if rollback_lock {
+        json!({ "added": {}, "removed": {} })
+    } else {
+        project.permission_diff(&root, &bootstrap::plugin_registry())?
+    };
     if rollback_lock {
-        project.rollback_lockfile(&root)?;
+        project.rollback_lockfile(&root, &bootstrap::plugin_registry())?;
     } else if update_lock {
         let has_added_permissions = permission_changes["added"]
             .as_object()
@@ -315,44 +480,110 @@ fn project_doctor(args: Vec<String>) -> anyhow::Result<()> {
         if has_added_permissions && !accept_permissions {
             bail!("permission update requires explicit --accept-permissions");
         }
-        project.write_lockfile(&root)?;
+        project.write_lockfile(&root, &bootstrap::plugin_registry())?;
     } else {
-        project.check_lockfile(&root)?;
+        project.check_lockfile(&root, &bootstrap::plugin_registry())?;
     }
-    let scene_path = project.scene_path(&root)?;
-    let entities = scene::validate_scene_file(&scene_path)?;
-    let effective = project.profile()?.resolve(&profile::Target::current())?;
+    let workspace = bootstrap::Workspace::at(&root)?;
+    let entities = scene::validate_scene_from(workspace.content().as_ref(), &project.scene)?;
+    let effective = project
+        .profile()?
+        .resolve(&profile::Target::current(), &bootstrap::plugin_registry())?;
     project.check_direct_dependencies(&effective)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "ok": true,
-            "project": project.name,
-            "engine": project.engine,
-            "entities": entities,
-            "plugins": effective.manifests().count(),
-            "lockUpdated": update_lock,
-            "lockRolledBack": rollback_lock,
-            "permissionChanges": permission_changes,
-        }))?
-    );
-    Ok(())
+    let export = doctor_export_readiness(&project, &root)?;
+    Ok(json!({
+        "ok": true,
+        "project": project.name,
+        "engine": project.engine,
+        "entities": entities,
+        "plugins": effective.manifests().count(),
+        "lockUpdated": update_lock,
+        "lockRolledBack": rollback_lock,
+        "permissionChanges": permission_changes,
+        "export": export,
+    }))
 }
 
-fn run_project_command(root: &Path, command: &str, args: &[&str]) -> anyhow::Result<()> {
-    let executable = if cfg!(windows) && command == "npm" {
-        "npm.cmd"
-    } else {
-        command
-    };
-    let status = ProcessCommand::new(executable)
-        .args(args)
-        .current_dir(root)
-        .status()?;
-    if !status.success() {
-        bail!("{command} {} failed in {}", args.join(" "), root.display());
+/// Checks what `moni build` would need, without building: the export
+/// template player, the icon file, the Windows SDK tools required for MSIX
+/// packaging, and the signing configuration. Every missing piece is reported
+/// with the reason and the fix; nothing here fails the whole command, so a
+/// project that never exports still passes `moni doctor`.
+#[cfg(feature = "build")]
+fn doctor_export_readiness(project: &project::GameProject, root: &Path) -> anyhow::Result<Value> {
+    let mut issues: Vec<Value> = Vec::new();
+    let mut template = Value::Null;
+    match build_support::ExportTemplate::resolve(&project.build.configuration) {
+        Ok(player) => {
+            template = json!({
+                "player": player.player.display().to_string(),
+                "rcedit": player.rcedit.as_ref().map(|path| path.display().to_string()),
+            });
+        }
+        Err(error) => issues.push(json!({
+            "code": "missing_export_template",
+            "message": format!("{error:#}"),
+        })),
     }
-    Ok(())
+    if let Some(icon) = &project.build.product.icon {
+        if !root.join(icon).is_file() {
+            issues.push(json!({
+                "code": "missing_icon",
+                "message": format!("build.product.icon '{icon}' does not exist"),
+            }));
+        }
+        if template["rcedit"].is_null() {
+            issues.push(json!({
+                "code": "missing_rcedit",
+                "message": "an icon is configured but rcedit is not available; install an engine \
+                            distribution that ships tools/rcedit.exe",
+            }));
+        }
+    }
+    if project.build.installer == "msix" {
+        for tool in ["MakeAppx.exe", "signtool.exe"] {
+            if moni_platform_windows::msix::find_tool(tool).is_err() {
+                issues.push(json!({
+                    "code": "missing_sdk_tool",
+                    "message": format!("{tool} was not found; install the Windows SDK"),
+                }));
+            }
+        }
+    }
+    let signing = match moni_platform_windows::SigningCredentials::from_environment() {
+        Ok(Some(credentials)) => json!({
+            "configured": true,
+            "certificate": credentials.thumbprint.clone().unwrap_or_else(|| "pfx".to_string()),
+            "timestampUrl": credentials.timestamp_url,
+        }),
+        Ok(None) => {
+            if project.build.update_url.is_some() {
+                issues.push(json!({
+                    "code": "missing_signing",
+                    "message": "build.updateUrl is set but no signing credentials are configured",
+                }));
+            }
+            json!({ "configured": false })
+        }
+        Err(error) => {
+            issues.push(json!({
+                "code": "invalid_signing",
+                "message": format!("{error}"),
+            }));
+            json!({ "configured": false })
+        }
+    };
+    Ok(json!({
+        "ready": issues.is_empty(),
+        "template": template,
+        "signing": signing,
+        "issues": issues,
+    }))
+}
+
+#[cfg(not(feature = "build"))]
+fn doctor_export_readiness(_project: &project::GameProject, _root: &Path) -> anyhow::Result<Value> {
+    Ok(json!({ "ready": false, "issues": [{ "code": "build_feature_disabled" }] }))
 }
 
 fn headless(args: Vec<String>) -> anyhow::Result<()> {
@@ -382,9 +613,15 @@ fn headless(args: Vec<String>) -> anyhow::Result<()> {
     // Registration phase only: even a non-empty profile never starts runtime
     // providers here. The headless profile is empty, so has_plugin checks
     // below keep their original meaning.
-    let mut session = bootstrap::headless_session(&profile_name, &scene_path)?;
-    let effective =
-        Profile::named(&profile_name)?.resolve(&moni_core::profile::Target::current())?;
+    let mut session = bootstrap::headless_session(
+        &profile_name,
+        &scene_path,
+        &bootstrap::Workspace::current()?,
+    )?;
+    let effective = Profile::named(&profile_name)?.resolve(
+        &moni_core::profile::Target::current(),
+        &bootstrap::plugin_registry(),
+    )?;
     let gpu_initialized = session.host_mut().has_plugin(CORE_RENDER);
     let quickjs_initialized = session.host_mut().has_plugin(CORE_SIMULATION)
         || session.host_mut().script_host_count() != 0;
@@ -481,17 +718,22 @@ fn profile_command(args: Vec<String>) -> anyhow::Result<()> {
         index += 1;
     }
     if action == "list" {
+        // The list comes from the same committed profiles data the resolver
+        // uses, so a data change shows up here without code changes.
+        let bundles: serde_json::Map<String, Value> = profile::named_bundles()
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    json!(profile::bundle_plugins(name).unwrap_or_default()),
+                )
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "profiles": ["minimal", "default", "headless", "editor", "serve"],
-                "bundles": {
-                    "minimal": [],
-                    "default": ["core.simulation", "core.render", "core.fbx"],
-                    "headless": [],
-                    "editor": ["core.render", "core.fbx", "core.editor", "core.simulation"],
-                    "serve": ["core.simulation"]
-                }
+                "profiles": profile::named_profiles(),
+                "bundles": bundles,
             }))?
         );
         return Ok(());
@@ -509,7 +751,7 @@ fn profile_command(args: Vec<String>) -> anyhow::Result<()> {
     for (id, value) in configs {
         profile = profile.with_config(&id, value);
     }
-    let effective = profile.resolve(&target)?;
+    let effective = profile.resolve(&target, &bootstrap::plugin_registry())?;
     println!("{}", serde_json::to_string_pretty(&effective.dump())?);
     Ok(())
 }
@@ -536,12 +778,15 @@ fn editor_command(args: Vec<String>) -> anyhow::Result<()> {
     let hot_reload = editor_args.iter().any(|arg| arg == "--hot-reload");
     let auto_build = !editor_args.iter().any(|arg| arg == "--frames");
     let plan = resolve_editor_launch(project_arg.as_deref(), &env::current_dir()?, hot_reload)?;
-    // --project is process-wide: from here on every workspace-relative path
-    // (documents, assets, scripts, saves) resolves against the project root.
-    // Running inside the project directory needs no chdir.
-    if let Some(root) = &plan.project_root {
-        env::set_current_dir(root)?;
-    }
+    // The project root (or the working directory in workspace mode) becomes
+    // the session's content and user data source; the process working
+    // directory is never changed.
+    let workspace = bootstrap::Workspace::at(
+        plan.project_root
+            .as_deref()
+            .unwrap_or(plan.launch_directory.as_path()),
+    )?;
+    let content = workspace.content().clone();
     let profile = plan.profile;
     moni_editor::run(
         moni_editor::EditorLaunch {
@@ -549,20 +794,35 @@ fn editor_command(args: Vec<String>) -> anyhow::Result<()> {
             scene_path: plan.scene,
             project: plan.project,
             auto_build,
+            content: workspace.content().clone(),
+            user_data: workspace.user_data().clone(),
         },
         editor_args,
         Box::new(move |session, window, _hot_reload| {
-            // The composition root installs the script runtime so play mode
-            // runs game scripts; outside play they stay inert (no ticks).
-            session
-                .engine_mut()
-                .set_script_runtime(Box::new(QuickJsScriptRuntime::new()));
+            // The scripting plugin owns the script runtime and installs it as
+            // the script.runtime service during its start phase; outside play
+            // no ticks run, so game scripts stay inert.
             // Registration phase only, with the window attached to the render
             // plugin: scene loading and render startup stay inside the editor
             // so they run after its event loop has a surface. The profile is
             // fully resolved up front (project patches + editor tool plugins
             // + render config), so the session and the registration agree.
-            bootstrap::register_profile(&profile, session.host_mut(), Some(Arc::clone(window)))?;
+            bootstrap::register_profile(
+                &profile,
+                session.host_mut(),
+                Some(Arc::clone(window)),
+                &content,
+            )?;
+            let crash_reports = session
+                .user_data()
+                .physical_path("target/crash-reports")
+                .context("could not resolve the crash report directory")?;
+            if let Some(render) = session
+                .host_mut()
+                .plugin_mut::<moni_render::plugin::RenderPlugin>(CORE_RENDER)
+            {
+                render.set_crash_report_dir(crash_reports);
+            }
             Ok(())
         }),
     )
@@ -573,36 +833,51 @@ const DEFAULT_EDITOR_SCENE: &str = "testing/assets/benchmark-3d.mnsc";
 
 /// The resolved editor launch state, produced by [`resolve_editor_launch`]:
 /// the merged profile, the default scene, the detected project, and the
-/// root to chdir into.
+/// directory whose content the session edits.
 #[derive(Debug)]
 pub(crate) struct EditorLaunchPlan {
     pub profile: Profile,
     pub scene: String,
     pub project: Option<moni_editor::EditorProject>,
-    /// Project root to chdir into (`--project` only; running inside the
-    /// project directory already has the right working directory).
+    /// Project root given through `--project`.
     pub project_root: Option<PathBuf>,
+    /// The directory the session edits: the project root, or the working
+    /// directory in workspace mode.
+    pub launch_directory: PathBuf,
 }
 
-/// The editor's own tool plugins, force-enabled on top of any base profile:
-/// play mode needs the simulation provider, the viewport needs render (which
-/// pulls FBX assets), and the panels need the editor capability grant.
-const EDITOR_TOOL_PLUGINS: [&str; 4] =
-    ["core.render", "core.editor", "core.simulation", "core.fbx"];
+/// The editor's own tool plugins, from the `editor-tools` patch layer in
+/// `profiles/profiles.json`: play mode needs the simulation provider, the
+/// viewport needs render (which pulls FBX assets), and the panels need the
+/// editor capability grant. Test-only: production code applies the layer
+/// through [`editor_tool_profile`].
+#[cfg(test)]
+fn editor_tool_plugins() -> Vec<&'static str> {
+    let layer = profile::patch_layer("editor-tools").expect("the committed editor-tools layer");
+    layer
+        .iter()
+        .filter(|patch| patch.enabled)
+        .map(|patch| patch.plugin.as_str())
+        .collect()
+}
 
 /// Builds the editor profile from a base profile: the base's patches/config
-/// apply first, the tool-enable patches follow (so a project patch disabling
-/// a tool is overridden), and the render config patch comes last (its keys
-/// merge over project config keys, later keys winning).
+/// apply first, the `editor-tools` patch layer follows (so a project patch
+/// disabling a tool is overridden), and the CLI hot-reload flag comes last
+/// (its keys win over the data file's defaults).
 fn editor_tool_profile(base: Profile, hot_reload: bool) -> Profile {
     let mut profile = base;
-    for id in EDITOR_TOOL_PLUGINS {
-        profile = profile.with_patch(id, true);
+    let layer = profile::patch_layer("editor-tools").expect("the committed editor-tools layer");
+    for patch in layer {
+        profile = profile.with_patch(&patch.plugin, patch.enabled);
+        if let Some(config) = &patch.config {
+            profile = profile.with_config(&patch.plugin, config.clone());
+        }
     }
-    profile.with_config(
-        "core.render",
-        json!({ "collectGpuTimestamps": true, "hotReload": hot_reload }),
-    )
+    if hot_reload {
+        profile = profile.with_config("core.render", json!({ "hotReload": true }));
+    }
+    profile
 }
 
 /// Resolves the editor launch from the command line and the working
@@ -651,11 +926,13 @@ pub(crate) fn resolve_editor_launch(
             DEFAULT_EDITOR_SCENE.to_string(),
         ),
     };
+    let launch_directory = project_root.clone().unwrap_or_else(|| cwd.to_path_buf());
     Ok(EditorLaunchPlan {
         profile,
         scene,
         project,
         project_root,
+        launch_directory,
     })
 }
 
@@ -686,12 +963,11 @@ fn scene_roundtrip(args: Vec<String>) -> anyhow::Result<()> {
         index += 1;
     }
     let input = input.ok_or_else(|| anyhow::anyhow!("scene requires a .mnsc path"))?;
-    let input_path = workspace_path(&input)?;
-    let world = scene::load_scene(&input_path)?;
+    let workspace = bootstrap::Workspace::current()?;
+    let world = scene::load_scene_from(workspace.content().as_ref(), &input)?;
     let mut engine = Engine::new();
     engine.load_world(world)?;
-    let output_path = workspace_path(&output)?;
-    scene::save_scene(engine.world(), &name, &output_path)?;
+    scene::save_scene_to(workspace.content().as_ref(), engine.world(), &name, &output)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -709,7 +985,6 @@ fn demo(args: Vec<String>) -> anyhow::Result<()> {
     let mut ticks = 120_u64;
     let mut output = "target/demo.svg".to_string();
     let mut snapshot = "target/demo-snapshot.json".to_string();
-    let mut script = "examples/dist/model-orbit.js".to_string();
 
     let mut index = 0;
     while index < args.len() {
@@ -736,13 +1011,6 @@ fn demo(args: Vec<String>) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--snapshot requires a path"))?
                     .clone();
             }
-            "--script" => {
-                index += 1;
-                script = args
-                    .get(index)
-                    .ok_or_else(|| anyhow::anyhow!("--script requires a path"))?
-                    .clone();
-            }
             unknown => bail!("unknown demo option '{unknown}'"),
         };
         index += 1;
@@ -754,35 +1022,28 @@ fn demo(args: Vec<String>) -> anyhow::Result<()> {
         );
     }
 
-    let script_path = workspace_path(&script)?;
-    let source = fs::read_to_string(&script_path).with_context(|| {
-        format!(
-            "could not read {}; run 'npm install && npm run build' first",
-            script_path.display()
+    // The demo runs through the same plugin-host composition as the rest of
+    // the engine: the scripting plugin owns the runtime, so its hosts and
+    // event plumbing follow the service lifecycle.
+    let workspace = bootstrap::Workspace::current()?;
+    let mut session = bootstrap::serve_session(&workspace)?;
+    session.load_scene("testing/assets/benchmark-2d.mnsc")?;
+    let step_result = session.step(ticks)?;
+    let svg = moni_core::render::render_svg(session.world());
+
+    workspace
+        .content()
+        .write(&output, svg.as_bytes())
+        .context("could not write the demo SVG")?;
+    workspace
+        .content()
+        .write(
+            &snapshot,
+            serde_json::to_string_pretty(session.world())?.as_bytes(),
         )
-    })?;
+        .context("could not write the demo snapshot")?;
 
-    let mut engine = demo_engine(source)?;
-    engine.set_script_runtime(Box::new(QuickJsScriptRuntime::new()));
-    let step_result = engine.step(ticks)?;
-    let svg = moni_core::render::render_svg(engine.world());
-
-    let output_path = workspace_path(&output)?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&output_path, svg)?;
-
-    let snapshot_path = workspace_path(&snapshot)?;
-    if let Some(parent) = snapshot_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(
-        &snapshot_path,
-        serde_json::to_string_pretty(engine.world())?,
-    )?;
-
-    let events = engine.take_events();
+    let events = session.host_mut().take_events();
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -797,32 +1058,14 @@ fn demo(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn demo_engine(source: String) -> anyhow::Result<Engine> {
-    external_model_engine(source, "testing/assets/benchmark-2d.mnsc")
-}
-
-pub(crate) fn demo_engine_3d(source: String) -> anyhow::Result<Engine> {
-    external_model_engine(source, "testing/assets/benchmark-3d.mnsc")
-}
-
-fn external_model_engine(_source: String, scene_path: &str) -> anyhow::Result<Engine> {
-    let path = workspace_path(scene_path)?;
-    let world = scene::load_scene(&path)?;
-    let mut engine = Engine::new();
-    engine.load_world(world)?;
-    Ok(engine)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A fresh scratch directory inside the workspace's ignored target
+    /// directory; project-creation tests build their game repositories here.
     fn temp_root(label: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("moni-template-test-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create temp root");
-        root
+        moni_core::scratch::scratch_dir(Path::new(env!("CARGO_MANIFEST_DIR")), label)
     }
 
     fn collect_files(root: &Path, out: &mut Vec<PathBuf>) {
@@ -873,7 +1116,9 @@ mod tests {
             .to_string();
         let project = project::GameProject::load(&root).expect("load generated project");
         assert_eq!(project.name, expected_name);
-        project.check_lockfile(&root).expect("fresh lockfile");
+        project
+            .check_lockfile(&root, &bootstrap::plugin_registry())
+            .expect("fresh lockfile");
 
         let mut files = Vec::new();
         collect_files(&root, &mut files);
@@ -887,12 +1132,7 @@ mod tests {
                 continue;
             }
             let contents = std::fs::read_to_string(&file).expect("template files are text");
-            for needle in [
-                "CARGO_MANIFEST_DIR",
-                "moni-engine",
-                "workspace\\code",
-                "workspace/code",
-            ] {
+            for needle in ["CARGO_MANIFEST_DIR", "workspace\\code", "workspace/code"] {
                 assert!(
                     !contents.contains(needle),
                     "{} references engine path '{needle}'",
@@ -940,6 +1180,28 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// `moni doctor --rollback-lock` restores the lockfile backup even when
+    /// the current lockfile is not valid JSON; the rollback path must never
+    /// require parsing the file it is about to replace.
+    #[test]
+    fn doctor_rollback_lock_restores_a_corrupted_lockfile() {
+        let root = temp_root("rollback-lock");
+        initialize_project(&root).expect("initialize project");
+        let project = project::GameProject::load(&root).expect("load project");
+        project
+            .write_lockfile(&root, &bootstrap::plugin_registry())
+            .expect("refresh lockfile and backup");
+        fs::write(root.join("moni.lock"), "{ not valid json").expect("corrupt lockfile");
+
+        let report = project_doctor_in(root.clone(), vec!["--rollback-lock".to_string()])
+            .expect("rollback succeeds despite the corrupted lockfile");
+        assert_eq!(report["lockRolledBack"], json!(true));
+        project
+            .check_lockfile(&root, &bootstrap::plugin_registry())
+            .expect("the restored lockfile passes validation again");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// `moni editor` inside a project directory adopts it: the project
     /// profile (with the editor's tool plugins forced on top) is the base,
     /// the main scene is the default document scene, and `--project` plans a
@@ -976,9 +1238,9 @@ mod tests {
         );
         let effective = plan
             .profile
-            .resolve(&profile::Target::current())
+            .resolve(&profile::Target::current(), &bootstrap::plugin_registry())
             .expect("resolve project profile");
-        for id in EDITOR_TOOL_PLUGINS {
+        for id in editor_tool_plugins() {
             assert!(
                 effective.contains(id),
                 "the editor forces {id} on the project profile"
@@ -1042,7 +1304,7 @@ mod tests {
         let plan = resolve_editor_launch(Some(&root), &root, true).expect("launch plan");
         let effective = plan
             .profile
-            .resolve(&profile::Target::current())
+            .resolve(&profile::Target::current(), &bootstrap::plugin_registry())
             .expect("resolve patched profile");
         assert!(
             effective.contains("core.render"),
@@ -1055,8 +1317,8 @@ mod tests {
         );
         assert_eq!(
             effective.config_for("core.render"),
-            Some(&json!({ "collectGpuTimestamps": true, "hotReload": true })),
-            "the editor's render config patch carries GPU timestamps and hot reload"
+            Some(&json!({ "collectGpuTimestamps": false, "hotReload": true })),
+            "GPU sampling stays off until the performance panel turns it on, and hot reload follows the flag"
         );
         let _ = fs::remove_dir_all(&root);
     }

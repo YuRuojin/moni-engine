@@ -1,7 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
@@ -168,13 +165,7 @@ struct LoadSnapshotArgs {
 }
 
 impl Response {
-    pub(crate) fn success(
-        id: Value,
-        result: Value,
-        events: Vec<Event>,
-        revision: u64,
-        seq: u64,
-    ) -> Self {
+    pub fn success(id: Value, result: Value, events: Vec<Event>, revision: u64, seq: u64) -> Self {
         Self {
             id,
             ok: true,
@@ -186,7 +177,7 @@ impl Response {
         }
     }
 
-    pub(crate) fn error(
+    pub fn error(
         id: Value,
         error: EngineError,
         events: Vec<Event>,
@@ -210,9 +201,11 @@ impl Response {
 }
 
 /// Engine-level command execution shared by the top-level dispatch, atomic
-/// batches, and dry runs. Covers the built-in world commands only.
+/// batches, and dry runs. Covers the built-in world commands only. File
+/// access goes through `user_data`, the session's writable content source.
 pub(crate) fn execute_engine_command(
     engine: &mut Engine,
+    user_data: &dyn crate::content::ContentSource,
     command: &str,
     args: &Value,
 ) -> Result<Value, EngineError> {
@@ -302,16 +295,32 @@ pub(crate) fn execute_engine_command(
             )
         }),
         "load_snapshot" => parse_args::<LoadSnapshotArgs>(args.clone()).and_then(|args| {
-            let world = crate::scene::snapshot_from_value(args.snapshot)
+            let mut world = crate::scene::snapshot_from_value(args.snapshot)
                 .map_err(|error| EngineError::new("invalid_snapshot", error.to_string()))?;
+            // Snapshots are engine-produced world dumps, so every component
+            // must be understood: unknown components are rejected instead of
+            // being silently retained, and registered values migrate and
+            // validate exactly like a scene load.
+            let report = crate::session::validate_world_components(
+                engine,
+                &mut world,
+                crate::session::UnknownComponentPolicy::Reject,
+            )?;
+            let entities = world.entities.len();
             engine.load_world(world)?;
-            Ok(json!({ "loaded": true }))
+            Ok(json!({
+                "loaded": true,
+                "entities": entities,
+                "migrated": report.migrated,
+                "preservedFuture": report.preserved_future,
+            }))
         }),
-        "save" => parse_args::<PathArgs>(args.clone()).and_then(|args| save(engine, &args.path)),
-        "load" => parse_args::<PathArgs>(args.clone()).and_then(|args| load(engine, &args.path)),
-        "render" => {
-            parse_args::<RenderArgs>(args.clone()).and_then(|args| render(engine, args.path))
-        }
+        "save" => parse_args::<PathArgs>(args.clone())
+            .and_then(|args| save(engine, user_data, &args.path)),
+        "load" => parse_args::<PathArgs>(args.clone())
+            .and_then(|args| load(engine, user_data, &args.path)),
+        "render" => parse_args::<RenderArgs>(args.clone())
+            .and_then(|args| render(engine, user_data, args.path)),
         "reset" => {
             engine.reset();
             Ok(json!({ "reset": true }))
@@ -585,14 +594,11 @@ fn batch(session: &mut RuntimeSession, args: Value) -> Result<Value, EngineError
 fn batch_rejection(session: &mut RuntimeSession, command: &str) -> Option<EngineError> {
     let supports_batch = if let Some(descriptor) = builtin_commands().get(command) {
         descriptor.supports_batch
-    } else if let Some(descriptor) = session
-        .host_mut()
-        .plugin_command_descriptor(command)
-        .map(|descriptor| descriptor.supports_batch)
-    {
-        descriptor
     } else {
-        return None;
+        session
+            .host_mut()
+            .plugin_command_descriptor(command)
+            .map(|descriptor| descriptor.supports_batch)?
     };
     if supports_batch {
         return None;
@@ -621,14 +627,11 @@ fn batch_rejection(session: &mut RuntimeSession, command: &str) -> Option<Engine
 fn dry_run_rejection(session: &mut RuntimeSession, command: &str) -> Option<EngineError> {
     let supports_dry_run = if let Some(descriptor) = builtin_commands().get(command) {
         descriptor.supports_dry_run
-    } else if let Some(supports) = session
-        .host_mut()
-        .plugin_command_descriptor(command)
-        .map(|descriptor| descriptor.supports_dry_run)
-    {
-        supports
     } else {
-        return None;
+        session
+            .host_mut()
+            .plugin_command_descriptor(command)
+            .map(|descriptor| descriptor.supports_dry_run)?
     };
     if supports_dry_run {
         return None;
@@ -677,7 +680,13 @@ fn batch_dry_run(session: &mut RuntimeSession, batch: &BatchArgs) -> Result<Valu
                 &request.args,
             )
         } else {
-            execute_engine_command(&mut scratch, &request.command, &request.args)
+            let user_data = std::sync::Arc::clone(session.user_data());
+            execute_engine_command(
+                &mut scratch,
+                user_data.as_ref(),
+                &request.command,
+                &request.args,
+            )
         };
         match outcome {
             Ok(result) => results.push(result),
@@ -722,7 +731,8 @@ fn execute_subcommand(
     if session.host_mut().has_plugin_command(command) {
         return session.host_mut().execute_plugin_command(command, args);
     }
-    execute_engine_command(session.engine_mut(), command, args)
+    let user_data = std::sync::Arc::clone(session.user_data());
+    execute_engine_command(session.engine_mut(), user_data.as_ref(), command, args)
 }
 
 /// Top-level dispatch for one protocol request.
@@ -750,6 +760,35 @@ fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, EngineError> {
     })
 }
 
+/// Validates command arguments against a registered JSON Schema. A `Null`
+/// schema imposes no constraints. A mismatch fails with the protocol's
+/// `invalid_arguments` contract, attaching the first failing paths as
+/// structured details.
+pub fn validate_args_schema(schema: &Value, args: &Value) -> Result<(), EngineError> {
+    if schema.is_null() {
+        return Ok(());
+    }
+    let validator = jsonschema::validator_for(schema).map_err(|error| {
+        EngineError::new(
+            "invalid_schema",
+            format!("the registered args schema is not valid JSON Schema: {error}"),
+        )
+    })?;
+    if validator.is_valid(args) {
+        return Ok(());
+    }
+    let errors: Vec<String> = validator
+        .iter_errors(args)
+        .take(3)
+        .map(|error| error.to_string())
+        .collect();
+    Err(EngineError::new(
+        "invalid_arguments",
+        "command arguments do not match the registered schema",
+    )
+    .with_details(json!({ "errors": errors })))
+}
+
 fn query(engine: &Engine, entity: Option<u64>) -> Result<Value, EngineError> {
     match entity {
         Some(id) => {
@@ -772,64 +811,99 @@ fn query(engine: &Engine, entity: Option<u64>) -> Result<Value, EngineError> {
     }
 }
 
-fn save(engine: &Engine, raw_path: &str) -> Result<Value, EngineError> {
-    let path = workspace_path(raw_path, true)?;
+fn save(
+    engine: &Engine,
+    user_data: &dyn crate::content::ContentSource,
+    raw_path: &str,
+) -> Result<Value, EngineError> {
+    validate_user_path(raw_path)?;
+    if raw_path.to_ascii_lowercase().ends_with(".mnsc") {
+        // A snapshot written over a scene file would silently replace the
+        // declarative .mnsc format with a world dump; scene files are saved
+        // through the scene path only.
+        return Err(EngineError::new(
+            "invalid_path",
+            "protocol save writes world snapshots; .mnsc scene files are saved through scene_save",
+        ));
+    }
     let contents = serde_json::to_string_pretty(engine.world()).map_err(|error| {
         EngineError::new(
             "serialization_error",
             format!("could not serialize world: {error}"),
         )
     })?;
-    fs::write(&path, contents).map_err(|error| io_error("could not save snapshot", error))?;
+    user_data
+        .write(raw_path, contents.as_bytes())
+        .map_err(|error| io_error("could not save snapshot", error))?;
     Ok(json!({ "path": raw_path }))
 }
 
-fn load(engine: &mut Engine, raw_path: &str) -> Result<Value, EngineError> {
-    let path = workspace_path(raw_path, false)?;
-    let contents =
-        fs::read_to_string(&path).map_err(|error| io_error("could not read snapshot", error))?;
-    let world = crate::scene::load_snapshot(&contents)
+fn load(
+    engine: &mut Engine,
+    user_data: &dyn crate::content::ContentSource,
+    raw_path: &str,
+) -> Result<Value, EngineError> {
+    validate_user_path(raw_path)?;
+    let contents = String::from_utf8(
+        user_data
+            .read(raw_path)
+            .map_err(|error| io_error("could not read snapshot", error))?,
+    )
+    .map_err(|error| {
+        EngineError::new(
+            "invalid_snapshot",
+            format!("snapshot is not UTF-8: {error}"),
+        )
+    })?;
+    let mut world = crate::scene::load_snapshot(&contents)
         .map_err(|error| EngineError::new("invalid_snapshot", error.to_string()))?;
+    // Same contract as `load_snapshot`: engine-produced dumps must be fully
+    // understood by the registry.
+    let report = crate::session::validate_world_components(
+        engine,
+        &mut world,
+        crate::session::UnknownComponentPolicy::Reject,
+    )?;
+    let entities = world.entities.len();
     engine.load_world(world)?;
-    Ok(json!({ "path": raw_path }))
+    Ok(json!({
+        "path": raw_path,
+        "entities": entities,
+        "migrated": report.migrated,
+        "preservedFuture": report.preserved_future,
+    }))
 }
 
-fn render(engine: &Engine, raw_path: Option<String>) -> Result<Value, EngineError> {
+fn render(
+    engine: &Engine,
+    user_data: &dyn crate::content::ContentSource,
+    raw_path: Option<String>,
+) -> Result<Value, EngineError> {
     let svg = render_svg(engine.world());
     if let Some(raw_path) = raw_path {
-        let path = workspace_path(&raw_path, true)?;
-        fs::write(&path, &svg).map_err(|error| io_error("could not write SVG", error))?;
+        validate_user_path(&raw_path)?;
+        user_data
+            .write(&raw_path, svg.as_bytes())
+            .map_err(|error| io_error("could not write SVG", error))?;
         Ok(json!({ "path": raw_path, "bytes": svg.len() }))
     } else {
         Ok(json!({ "svg": svg }))
     }
 }
 
-fn workspace_path(raw_path: &str, create_parent: bool) -> Result<PathBuf, EngineError> {
+/// Paths of the file-writing commands must be workspace-relative inside the
+/// user data source.
+fn validate_user_path(raw_path: &str) -> Result<(), EngineError> {
     if raw_path.trim().is_empty() {
         return Err(EngineError::new("invalid_path", "path must not be empty"));
     }
-    let path = Path::new(raw_path);
-    let has_forbidden_component = path.components().any(|component| {
-        matches!(
-            component,
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir
-        )
-    });
-    if path.is_absolute() || has_forbidden_component {
+    if !crate::workspace::is_workspace_relative(raw_path) {
         return Err(EngineError::new(
             "path_outside_workspace",
-            "snapshot and render paths must stay inside the current workspace",
+            "snapshot and render paths must stay inside the workspace",
         ));
     }
-    let root =
-        env::current_dir().map_err(|error| io_error("could not resolve workspace", error))?;
-    let path = root.join(path);
-    if create_parent && let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| io_error("could not create output directory", error))?;
-    }
-    Ok(path)
+    Ok(())
 }
 
 fn io_error(context: &str, error: std::io::Error) -> EngineError {
@@ -838,7 +912,7 @@ fn io_error(context: &str, error: std::io::Error) -> EngineError {
 
 pub fn capabilities() -> Value {
     json!({
-        "protocol": "moni-engine-control/1",
+        "protocol": "moni-control/1",
         "transport": "NDJSON over stdin/stdout",
         "world": {
             "snapshotVersion": 2,
@@ -875,13 +949,14 @@ pub fn capabilities() -> Value {
             "revision": "Every response carries the world revision; mutations bump it and failed commands leave it unchanged",
             "expectedRevision": "Batch and single requests may pin a revision; mismatches fail with revision_conflict before any change",
             "requestId": "String or number request IDs are idempotent: replays with identical payload return the cached response; reuse with different payload fails with duplicate_request_id",
+            "requestCache": format!("Up to 256 most recent request IDs with a total serialized budget of {} bytes; oldest entries are evicted first", crate::session::REQUEST_CACHE_BYTE_LIMIT),
             "eventSeq": "Session-wide watermark of delivered events",
             "batchRollback": "Any failing request rolls back the whole batch: no partial modification, no leaked events. Commands declare batch and dry-run support through their descriptor metadata (see the per-command flags); non-batchable commands are rejected with invalid_batch_command, non-dry-runnable ones with dry_run_unsupported."
         },
         "components": crate::components::ComponentRegistry::new().agent_schemas(),
         "profiles": {
             "pluginApiVersion": 1,
-            "bundles": ["minimal", "default", "headless", "editor"],
+            "bundles": ["minimal", "default", "headless", "serve", "editor"],
             "moduleDomains": ["runtime", "editor", "build", "developer", "test"],
             "patches": "ordered enable/disable by plugin ID",
             "pruning": "effective-tree and runtime instantiation only"
@@ -1008,6 +1083,11 @@ pub fn capabilities_for(session: &mut RuntimeSession) -> Value {
     // The session engine owns the registry, so dynamically registered
     // components appear here automatically with their x-component metadata.
     capabilities["components"] = session.engine().registry().agent_schemas();
+    // The scripting provider owns the runtime's actual limits; when it is
+    // running, its authoritative values override the static defaults.
+    if let Some(limits) = session.host_mut().script_runtime_limits() {
+        capabilities["script"]["limits"] = limits;
+    }
     capabilities["session"] = json!({
         "profile": session.profile_name(),
         "revision": session.revision(),
@@ -1026,10 +1106,21 @@ mod tests {
     use crate::plugins::SimulationPlugin;
     use crate::profile::Profile;
 
+    /// A session whose content and user data are the crate directory (the
+    /// test binary's working directory).
     fn session() -> RuntimeSession {
+        let source: crate::content::SharedContent = std::sync::Arc::new(
+            crate::content::DirectoryContentSource::new(
+                std::env::current_dir().expect("cwd"),
+                true,
+            )
+            .expect("open the crate directory"),
+        );
         RuntimeSession::new(
             Engine::new(),
             Profile::named("minimal").expect("minimal profile"),
+            source.clone(),
+            source,
         )
     }
 

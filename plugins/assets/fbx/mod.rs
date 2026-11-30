@@ -15,12 +15,18 @@ pub struct FbxMesh {
     pub vertices: Vec<FbxVertex>,
 }
 
+/// Loads an FBX file from disk.
 pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
-    let filename = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("FBX path is not valid UTF-8: {}", path.display()))?;
-    let scene = ufbx::load_file(
-        filename,
+    let bytes =
+        std::fs::read(path).with_context(|| format!("could not read FBX {}", path.display()))?;
+    load_fbx_bytes(&bytes, &path.display().to_string())
+}
+
+/// Loads an FBX document from memory (a file or a content pack entry);
+/// `label` names the source in error messages.
+pub fn load_fbx_bytes(bytes: &[u8], label: &str) -> anyhow::Result<FbxMesh> {
+    let scene = ufbx::load_memory(
+        bytes,
         LoadOpts {
             ignore_animation: true,
             ignore_embedded: true,
@@ -36,7 +42,7 @@ pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
         },
     )
     .map_err(|error| anyhow::anyhow!("{error:?}"))
-    .with_context(|| format!("could not parse FBX {}", path.display()))?;
+    .with_context(|| format!("could not parse FBX {label}"))?;
 
     let mut vertices = Vec::new();
     let mut minimum = [f64::INFINITY; 3];
@@ -70,7 +76,7 @@ pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
                 };
                 let position = [position.x, position.y, position.z];
                 if position.iter().any(|value| !value.is_finite()) {
-                    bail!("FBX {} contains a non-finite vertex", path.display());
+                    bail!("FBX {label} contains a non-finite vertex");
                 }
                 for axis in 0..3 {
                     minimum[axis] = minimum[axis].min(position[axis]);
@@ -85,7 +91,7 @@ pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
         }
     }
     if vertices.is_empty() {
-        bail!("FBX {} contains no visible triangles", path.display());
+        bail!("FBX {label} contains no visible triangles");
     }
 
     let center = [
@@ -97,7 +103,7 @@ pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
         .max(maximum[1] - minimum[1])
         .max(maximum[2] - minimum[2]);
     if !extent.is_finite() || extent <= 0.0 {
-        bail!("FBX {} has no finite spatial extent", path.display());
+        bail!("FBX {label} has no finite spatial extent");
     }
     let scale = 2.0 / extent;
     for vertex in &mut vertices {
@@ -112,7 +118,7 @@ pub fn load_fbx(path: &Path) -> anyhow::Result<FbxMesh> {
             ((source[2] - center[2]) * scale) as f32,
         ];
     }
-    for triangle in vertices.chunks_exact_mut(3) {
+    for triangle in vertices.as_chunks_mut::<3>().0 {
         if triangle
             .iter()
             .all(|vertex| dot(vertex.normal, vertex.normal) > 0.000001)

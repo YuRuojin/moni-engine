@@ -1,6 +1,7 @@
+#[cfg(feature = "editor-ui")]
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,10 @@ struct GpuTiming {
     resolve_buffer: wgpu::Buffer,
     readback_buffer: wgpu::Buffer,
     frame_index: u64,
+    /// Runtime sampling switch (editor performance-panel toggle); the
+    /// timestamp resources exist whenever the device supports them.
+    sampling_enabled: bool,
+    pending_map: Option<std::sync::Arc<PendingMap>>,
 }
 
 impl GpuTiming {
@@ -137,11 +142,13 @@ impl GpuTiming {
             resolve_buffer,
             readback_buffer,
             frame_index: 0,
+            sampling_enabled: false,
+            pending_map: None,
         }
     }
 
     fn is_sampling(&self) -> bool {
-        self.frame_index.is_multiple_of(30)
+        self.sampling_enabled && self.frame_index.is_multiple_of(30)
     }
 
     fn writes(&self, first: u32) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
@@ -152,6 +159,15 @@ impl GpuTiming {
                 end_of_pass_write_index: Some(first + 1),
             })
     }
+}
+
+/// State of one asynchronous readback mapping: the map callback flips the
+/// flag, and the mapped data is read at the START of the next frame, so the
+/// render path never polls the device synchronously.
+#[derive(Default)]
+struct PendingMap {
+    ready: std::sync::atomic::AtomicBool,
+    error: std::sync::Mutex<Option<String>>,
 }
 
 /// Identifies one shared FBX GPU mesh: the same source file, tint color, and
@@ -284,10 +300,13 @@ pub struct GpuRenderer {
     capture_path: Option<PathBuf>,
     last_preparation_time: Duration,
     /// egui compositor for editor UI frames; owns the egui GPU resources and
-    /// paints onto the same surface view as the scene passes.
+    /// paints onto the same surface view as the scene passes. Only built
+    /// with the `editor-ui` feature, so the shipped player never links egui.
+    #[cfg(feature = "editor-ui")]
     egui_painter: egui_wgpu::Renderer,
     /// Editor UI frame handed over through `set_egui_frame`; consumed and
     /// freed by the next rendered frame.
+    #[cfg(feature = "editor-ui")]
     pending_egui: Option<EguiFrame>,
     /// Editor viewport ground grid: dedicated LineList pipeline, static
     /// lattice buffer, and visibility state. Invisible by default; only
@@ -301,7 +320,34 @@ pub struct GpuRenderer {
 /// frame's tessellated primitives (tessellated by the editor's egui context,
 /// whose font atlas normalizes the glyph UVs), its texture deltas, and the
 /// pixels-per-point scale for the screen descriptor.
+#[cfg(feature = "editor-ui")]
 type EguiFrame = (Vec<egui::ClippedPrimitive>, egui::TexturesDelta, f32);
+
+/// Writes a crash report into `directory` (created when missing) and returns
+/// its path. The caller owns the directory: the application's diagnostics
+/// location, never the system temporary directory. A failed write is an
+/// error, so the fatal condition that produced the report is never masked.
+pub fn write_crash_report(directory: &Path, message: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join(format!("moni-crash-{}.txt", std::process::id()));
+    std::fs::write(&path, message)?;
+    Ok(path)
+}
+
+/// Records a fatal GPU condition: the report always reaches the log; it is
+/// also written to `directory` when the application configured one.
+pub fn report_fatal_gpu_condition(directory: Option<&Path>, report: &str) {
+    match directory {
+        Some(directory) => match write_crash_report(directory, report) {
+            Ok(path) => tracing::error!("{report}crash report: {}", path.display()),
+            Err(error) => tracing::error!(
+                "{report}crash report could not be written to {}: {error}",
+                directory.display()
+            ),
+        },
+        None => tracing::error!("{report}no crash report directory is configured"),
+    }
+}
 
 impl GpuRenderer {
     pub fn new(
@@ -310,6 +356,8 @@ impl GpuRenderer {
         collect_gpu_timestamps: bool,
         load_fbx_assets: bool,
         hot_reload: bool,
+        crash_report_dir: Option<PathBuf>,
+        content: moni_core::content::SharedContent,
     ) -> anyhow::Result<Self> {
         pollster::block_on(Self::new_async(
             window,
@@ -317,7 +365,23 @@ impl GpuRenderer {
             collect_gpu_timestamps,
             load_fbx_assets,
             hot_reload,
+            crash_report_dir,
+            content,
         ))
+    }
+
+    /// Switches the asset source (the editor opened another project): the
+    /// loader is replaced and every mesh asset cache is dropped, so nothing
+    /// loaded from the previous source is served again. Sprites and built-in
+    /// meshes do not depend on the source and stay valid.
+    pub fn replace_content_source(&mut self, content: moni_core::content::SharedContent) {
+        let hot_reload = self.assets.hot_reload();
+        self.assets.shutdown();
+        self.assets = AssetRuntime::new_with_options(content, hot_reload);
+        self.fbx_meshes.clear();
+        self.fbx_objects.clear();
+        self.fbx_shared_meshes.clear();
+        self.failed_assets.clear();
     }
 
     async fn new_async(
@@ -326,6 +390,8 @@ impl GpuRenderer {
         collect_gpu_timestamps: bool,
         load_fbx_assets: bool,
         hot_reload: bool,
+        crash_report_dir: Option<PathBuf>,
+        content: moni_core::content::SharedContent,
     ) -> anyhow::Result<Self> {
         let render_thread = std::thread::current().id();
         let size = window.inner_size();
@@ -356,6 +422,16 @@ impl GpuRenderer {
             })
             .await
             .context("could not create a GPU device")?;
+        // Uncaptured wgpu errors are fatal by contract: a validation error
+        // means the GPU state that produced it is undefined, so continuing
+        // would corrupt the world. The report is logged and written before
+        // the panic, so panic hooks and crash handlers still run.
+        let fatal_dir = crash_report_dir.clone();
+        device.on_uncaptured_error(Arc::new(move |error| {
+            let report = format!("moni fatal: uncaptured wgpu error\n{error}\n");
+            report_fatal_gpu_condition(fatal_dir.as_deref(), &report);
+            panic!("{report}");
+        }));
 
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
@@ -386,6 +462,7 @@ impl GpuRenderer {
         // The egui compositor shares the surface format so editor UI paints
         // onto the same view as the scene passes. It stays unused until an
         // editor hands over a frame through the type-erased render API.
+        #[cfg(feature = "editor-ui")]
         let egui_painter =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
@@ -806,7 +883,7 @@ impl GpuRenderer {
             sprite_vertex_capacity: INITIAL_SPRITE_VERTEX_CAPACITY,
             mesh_vertex_capacity: INITIAL_MESH_VERTEX_CAPACITY,
             fbx_meshes: BTreeMap::new(),
-            assets: AssetRuntime::new_with_options(hot_reload),
+            assets: AssetRuntime::new_with_options(content, hot_reload),
             color_cache: ColorCache::default(),
             failed_assets: BTreeSet::new(),
             render_thread,
@@ -815,7 +892,9 @@ impl GpuRenderer {
             gpu_samples: Vec::new(),
             capture_path: None,
             last_preparation_time: Duration::ZERO,
+            #[cfg(feature = "editor-ui")]
             egui_painter,
+            #[cfg(feature = "editor-ui")]
             pending_egui: None,
             grid_pipeline,
             grid_vertex_buffer,
@@ -864,7 +943,9 @@ impl GpuRenderer {
 
     /// Stores a type-erased editor UI frame for the next rendered frame.
     /// Returns `false` when the payload is not the `egui::FullOutput` this
-    /// build understands; the frame slot then keeps its previous content.
+    /// build understands, or when the build has no editor UI support; the
+    /// frame slot then keeps its previous content.
+    #[cfg(feature = "editor-ui")]
     pub fn set_egui_frame(&mut self, frame: &mut dyn Any) -> bool {
         store_egui_frame(&mut self.pending_egui, frame)
     }
@@ -927,7 +1008,13 @@ impl GpuRenderer {
                 *callback_error.lock().expect("map error mutex") = Some(error.to_string());
             }
         });
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        // One-shot golden capture: the capture happens once per run, not on
+        // the per-frame path, so a bounded blocking wait is acceptable; the
+        // timeout keeps a wedged GPU from hanging the process.
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(2)),
+        })?;
         if let Some(error) = map_error.lock().expect("map error mutex").take() {
             return Err(anyhow::anyhow!(error));
         }
@@ -952,33 +1039,42 @@ impl GpuRenderer {
         Ok(())
     }
 
-    fn read_gpu_samples(&mut self) -> anyhow::Result<()> {
-        let Some(timing) = &self.gpu_timing else {
+    /// Reads the previous sampling frame's timestamps at the start of a
+    /// frame: the readback buffer was mapped asynchronously right after the
+    /// previous submit, so the render path never polls the device
+    /// synchronously for GPU samples.
+    fn collect_gpu_samples(&mut self) -> anyhow::Result<()> {
+        let pending = self
+            .gpu_timing
+            .as_ref()
+            .and_then(|timing| timing.pending_map.clone());
+        let Some(pending) = pending else {
             return Ok(());
         };
-        if !timing.is_sampling() {
-            return Ok(());
-        }
-        let map_error = Arc::new(std::sync::Mutex::new(Option::<String>::None));
-        let callback_error = Arc::clone(&map_error);
-        timing
-            .readback_buffer
-            .map_async(wgpu::MapMode::Read, 0..32, move |result| {
-                if let Err(error) = result {
-                    *callback_error.lock().expect("map error mutex") = Some(error.to_string());
-                }
-            });
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        if let Some(error) = map_error.lock().expect("map error mutex").take() {
+        if let Some(error) = pending.error.lock().expect("map error mutex").take() {
             return Err(anyhow::anyhow!(error));
         }
+        if !pending.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let timing = self.gpu_timing.as_ref().expect("GPU timing exists");
         let bytes = timing.readback_buffer.get_mapped_range(..)?;
         let mut timestamps = [0_u64; 4];
-        for (index, chunk) in bytes.chunks_exact(8).enumerate() {
-            timestamps[index] = u64::from_le_bytes(chunk.try_into()?);
+        for (index, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            timestamps[index] = u64::from_le_bytes(*chunk);
         }
         drop(bytes);
         timing.readback_buffer.unmap();
+        self.gpu_timing
+            .as_mut()
+            .expect("GPU timing exists")
+            .pending_map = None;
+
+        const GPU_SAMPLE_CAPACITY: usize = 64;
+        if self.gpu_samples.len() >= GPU_SAMPLE_CAPACITY {
+            let excess = self.gpu_samples.len() + 1 - GPU_SAMPLE_CAPACITY;
+            self.gpu_samples.drain(..excess);
+        }
         let period = self.queue.get_timestamp_period();
         let elapsed = |start: u64, end: u64| {
             if end >= start {
@@ -992,6 +1088,41 @@ impl GpuRenderer {
             elapsed(timestamps[2], timestamps[3]),
         ));
         Ok(())
+    }
+
+    /// Registers the asynchronous mapping for a sampling frame's timestamps
+    /// right after submit; the mapped data is read by the next
+    /// [`GpuRenderer::collect_gpu_samples`].
+    fn schedule_gpu_readback(&mut self) {
+        let Some(timing) = self.gpu_timing.as_ref() else {
+            return;
+        };
+        if !timing.is_sampling() {
+            return;
+        }
+        let pending = Arc::new(PendingMap::default());
+        let ready_flag = Arc::clone(&pending);
+        let error_flag = Arc::clone(&pending);
+        timing
+            .readback_buffer
+            .map_async(wgpu::MapMode::Read, 0..32, move |result| {
+                if let Err(error) = result {
+                    *error_flag.error.lock().expect("map error mutex") = Some(error.to_string());
+                }
+                ready_flag
+                    .ready
+                    .store(true, std::sync::atomic::Ordering::Release);
+            });
+        self.gpu_timing
+            .as_mut()
+            .expect("GPU timing exists")
+            .pending_map = Some(pending);
+    }
+
+    fn set_gpu_sampling(&mut self, enabled: bool) {
+        if let Some(timing) = self.gpu_timing.as_mut() {
+            timing.sampling_enabled = enabled;
+        }
     }
 
     fn prepare_fbx_objects(&mut self, world: &World, preload: bool) -> anyhow::Result<()> {
@@ -1211,7 +1342,7 @@ impl GpuRenderer {
     /// broken scene surfaces immediately.
     fn report_asset_failure(&mut self, key: &str, message: String) {
         if self.failed_assets.insert(key.to_string()) {
-            eprintln!("moni asset warning: {message}");
+            tracing::warn!(asset = key, "{message}");
         }
     }
 
@@ -1223,6 +1354,9 @@ impl GpuRenderer {
             self.render_thread,
             "GpuRenderer must stay on the thread that created it"
         );
+        // Read the previous sampling frame's mapped data before this frame's
+        // encoder copy targets the (now unmapped) readback buffer.
+        self.collect_gpu_samples()?;
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(output)
             | wgpu::CurrentSurfaceTexture::Suboptimal(output) => output,
@@ -1416,6 +1550,7 @@ impl GpuRenderer {
         // paints last, directly onto the surface view, before any capture
         // copy. Golden mode never receives a pending frame, so captures stay
         // byte-deterministic.
+        #[cfg(feature = "editor-ui")]
         if let Some(frame) = self.pending_egui.take() {
             self.paint_egui_frame(&mut encoder, &view, frame);
         }
@@ -1436,7 +1571,9 @@ impl GpuRenderer {
             .map(|path| (path, self.prepare_capture(&mut encoder, &output.texture)));
         self.last_preparation_time = preparation_started.elapsed();
         self.queue.submit(Some(encoder.finish()));
-        self.read_gpu_samples()?;
+        // Deferred mapping: this frame's timestamps are mapped asynchronously
+        // here and read at the start of the next frame, without polling.
+        self.schedule_gpu_readback();
         if let Some((path, (buffer, padded_bytes_per_row))) = capture {
             self.save_capture(&buffer, padded_bytes_per_row, &path)?;
         }
@@ -1447,6 +1584,7 @@ impl GpuRenderer {
     /// Applies the handed-over egui frame's texture deltas and paints the
     /// tessellated UI onto `view` in a load-op-load pass. The frame is
     /// consumed here; freed texture ids are released after painting.
+    #[cfg(feature = "editor-ui")]
     fn paint_egui_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2521,6 +2659,7 @@ fn srgb_to_linear(value: u8) -> f32 {
 /// understands, replacing any still-pending frame. Payloads of any other type
 /// are rejected without touching the slot, so a UI/render egui-version
 /// mismatch degrades to "no UI layer this frame" instead of panicking.
+#[cfg(feature = "editor-ui")]
 fn store_egui_frame(slot: &mut Option<EguiFrame>, frame: &mut dyn Any) -> bool {
     let Some(output) = frame.downcast_mut::<EguiFrame>() else {
         return false;
@@ -2533,6 +2672,26 @@ fn store_egui_frame(slot: &mut Option<EguiFrame>, frame: &mut dyn Any) -> bool {
 mod tests {
     use super::*;
     use moni_core::engine::Entity;
+
+    #[test]
+    fn crash_reports_are_written_into_the_configured_directory() {
+        let directory = moni_core::scratch::scratch_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "crash-report",
+        );
+        let path = write_crash_report(&directory, "unit-test crash\n").expect("write the report");
+        assert_eq!(
+            path,
+            directory.join(format!("moni-crash-{}.txt", std::process::id()))
+        );
+        let contents = std::fs::read_to_string(&path).expect("read report");
+        assert_eq!(contents, "unit-test crash\n");
+        // A directory that cannot be created (a file occupies the path) is
+        // reported, never ignored.
+        let occupied = directory.join("occupied");
+        std::fs::write(&occupied, "not a directory").expect("seed the blocking file");
+        assert!(write_crash_report(&occupied, "x").is_err());
+    }
 
     #[test]
     fn parse_color_matches_expected_channels() {
@@ -2886,6 +3045,7 @@ mod tests {
         assert!(caches.overlay.dirty, "a changed list rebuilds");
     }
 
+    #[cfg(feature = "editor-ui")]
     #[test]
     fn egui_frame_slot_accepts_only_matching_payloads() {
         let mut slot = None;
@@ -2935,7 +3095,7 @@ mod tests {
         let mut z_lines = 0;
         let mut x_axis_lines = 0;
         let mut z_axis_lines = 0;
-        for pair in vertices.chunks_exact(2) {
+        for pair in vertices.as_chunks::<2>().0 {
             let (from, to) = (pair[0].position, pair[1].position);
             assert_eq!(
                 pair[0].color, pair[1].color,

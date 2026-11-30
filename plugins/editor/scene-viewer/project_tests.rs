@@ -1,6 +1,7 @@
 //! Tests for project loading, the recent-projects list, and project
-//! creation. Every test uses its own temporary directories so nothing is
-//! written to the real user config directory.
+//! creation. Every test uses its own scratch directory under the crate's
+//! ignored `target/` directory so nothing is written to the real user
+//! config directory or the system temporary directory.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,14 +10,9 @@ use serde_json::json;
 
 use super::{EditorProject, RECENT_LIMIT, load_recent_projects, record_recent_project};
 
+/// A fresh scratch directory inside the crate's ignored target directory.
 fn temp_root(label: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "moni-editor-project-test-{label}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create temp root");
-    root
+    moni_core::scratch::scratch_dir(Path::new(env!("CARGO_MANIFEST_DIR")), label)
 }
 
 fn write_project(root: &Path, scene: &str) {
@@ -26,7 +22,7 @@ fn write_project(root: &Path, scene: &str) {
             "format": "moni-game-project",
             "version": 1,
             "name": root.file_name().and_then(|name| name.to_str()).expect("utf8 name"),
-            "engine": env!("CARGO_PKG_VERSION"),
+            "engine": moni_core::ENGINE_VERSION,
             "profile": "default",
             "scene": scene,
         })

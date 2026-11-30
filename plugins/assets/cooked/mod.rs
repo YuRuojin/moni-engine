@@ -34,7 +34,7 @@ pub fn decode_cooked_mesh(bytes: &[u8]) -> anyhow::Result<FbxMesh> {
         );
     }
     let mut vertices = Vec::with_capacity(count);
-    for record in bytes[HEADER_BYTES..].chunks_exact(VERTEX_BYTES) {
+    for record in bytes[HEADER_BYTES..].as_chunks::<VERTEX_BYTES>().0 {
         let mut values = [0_f32; 10];
         for (index, value) in values.iter_mut().enumerate() {
             *value = f32::from_le_bytes(record[index * 4..index * 4 + 4].try_into()?);

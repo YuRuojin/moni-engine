@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -29,12 +29,228 @@ pub struct GameProject {
     pub patches: Vec<ProfilePatch>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, ProjectDependency>,
+    /// Export settings. Every field has a default, so projects without a
+    /// `build` section build unchanged.
+    #[serde(default)]
+    pub build: BuildSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectDependency {
     pub version: String,
+}
+
+/// Export settings of a game project (`game.mngp` → `build`). Missing
+/// fields take the defaults of [`BuildSettings::default`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BuildSettings {
+    /// Export targets, for example `windows-x86_64`.
+    pub targets: Vec<String>,
+    /// `release` or `shipping`.
+    pub configuration: String,
+    pub product: ProductSettings,
+    pub content: ContentSettings,
+    /// `msix` (installer plus portable output) or `none` (portable only).
+    pub installer: String,
+    /// Address of the `.appinstaller` file used for updates; requires the
+    /// `msix` installer.
+    pub update_url: Option<String>,
+}
+
+impl Default for BuildSettings {
+    fn default() -> Self {
+        Self {
+            targets: default_build_targets(),
+            configuration: default_build_configuration(),
+            product: ProductSettings::default(),
+            content: ContentSettings::default(),
+            installer: default_installer(),
+            update_url: None,
+        }
+    }
+}
+
+/// Identity written into the exported executable and the installer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProductSettings {
+    /// Display name; defaults to the project name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Semantic version; defaults to `0.1.0`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Publisher shown by the installer.
+    #[serde(default)]
+    pub publisher: Option<String>,
+    /// Workspace-relative `.ico` file for the executable and the installer.
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// The project files that become the content of the export.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ContentSettings {
+    /// Glob patterns (relative to the project root) of files to export.
+    #[serde(default = "default_content_include")]
+    pub include: Vec<String>,
+    /// Glob patterns excluded after `include`; `.ts` outputs and build
+    /// caches never need to be listed, they are excluded on their own.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl Default for ContentSettings {
+    fn default() -> Self {
+        Self {
+            include: default_content_include(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
+/// The default product version when a project declares none.
+pub const DEFAULT_PRODUCT_VERSION: &str = "0.1.0";
+
+/// Installers a build can produce.
+pub const INSTALLERS: [&str; 2] = ["none", "msix"];
+
+fn default_build_targets() -> Vec<String> {
+    vec![crate::build::TARGET.to_string()]
+}
+
+fn default_build_configuration() -> String {
+    "release".to_string()
+}
+
+fn default_installer() -> String {
+    "msix".to_string()
+}
+
+fn default_content_include() -> Vec<String> {
+    vec![
+        "scenes/**".to_string(),
+        "scripts/**".to_string(),
+        "assets/**".to_string(),
+    ]
+}
+
+impl BuildSettings {
+    /// The product display name: the override, or the project name.
+    pub fn product_name<'a>(&'a self, project_name: &'a str) -> &'a str {
+        self.product
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(project_name)
+    }
+
+    /// The product version: the override, or the default.
+    pub fn product_version(&self) -> &str {
+        self.product
+            .version
+            .as_deref()
+            .unwrap_or(DEFAULT_PRODUCT_VERSION)
+    }
+
+    /// The four-part version MSIX requires (`Major.Minor.Build.Revision`)
+    /// for a semantic version; the revision is always 0.
+    pub fn msix_version(&self) -> anyhow::Result<String> {
+        let version = semver::Version::parse(self.product_version()).map_err(|error| {
+            anyhow::anyhow!(
+                "build.product.version '{}' is not a semantic version: {error}",
+                self.product_version()
+            )
+        })?;
+        for (name, part) in [
+            ("major", version.major),
+            ("minor", version.minor),
+            ("patch", version.patch),
+        ] {
+            if part > u16::MAX as u64 {
+                anyhow::bail!(
+                    "build.product.version has a {name} part above 65535, which MSIX cannot store"
+                );
+            }
+        }
+        Ok(format!(
+            "{}.{}.{}.0",
+            version.major, version.minor, version.patch
+        ))
+    }
+
+    /// Builds the include/exclude matchers for the content globs.
+    pub fn content_matchers(&self) -> anyhow::Result<(globset::GlobSet, globset::GlobSet)> {
+        let include = compile_globs("build.content.include", &self.content.include)?;
+        let exclude = compile_globs("build.content.exclude", &self.content.exclude)?;
+        Ok((include, exclude))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.targets.is_empty() {
+            bail!("build.targets must list at least one target");
+        }
+        for target in &self.targets {
+            if target != crate::build::TARGET {
+                bail!(
+                    "unsupported export target '{target}'; this engine exports {}",
+                    crate::build::TARGET
+                );
+            }
+        }
+        if !crate::build::is_valid_configuration(&self.configuration) {
+            bail!(
+                "build.configuration must be one of {:?}, got '{}'",
+                crate::build::CONFIGURATIONS,
+                self.configuration
+            );
+        }
+        if !INSTALLERS.contains(&self.installer.as_str()) {
+            bail!(
+                "build.installer must be one of {INSTALLERS:?}, got '{}'",
+                self.installer
+            );
+        }
+        if self.update_url.is_some() && self.installer != "msix" {
+            bail!("build.updateUrl requires build.installer = \"msix\"");
+        }
+        if let Some(name) = &self.product.name
+            && name.trim().is_empty()
+        {
+            bail!("build.product.name must not be empty");
+        }
+        self.msix_version()?;
+        if let Some(icon) = &self.product.icon {
+            validate_relative_path(icon, "build.product.icon")?;
+            if !icon.to_ascii_lowercase().ends_with(".ico") {
+                bail!("build.product.icon must point at a .ico file, got '{icon}'");
+            }
+        }
+        if self.content.include.is_empty() {
+            bail!("build.content.include must list at least one glob");
+        }
+        self.content_matchers()?;
+        Ok(())
+    }
+}
+
+/// Compiles glob patterns into one matcher; a malformed pattern is an error
+/// that names the field.
+fn compile_globs(field: &str, patterns: &[String]) -> anyhow::Result<globset::GlobSet> {
+    let mut builder = globset::GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .with_context(|| format!("{field} pattern '{pattern}' is not a valid glob"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .with_context(|| format!("{field} could not be compiled"))
 }
 
 impl GameProject {
@@ -58,14 +274,15 @@ impl GameProject {
         if self.name.trim().is_empty() {
             bail!("project name must not be empty");
         }
-        if self.engine != env!("CARGO_PKG_VERSION") {
+        if self.engine != crate::ENGINE_VERSION {
             bail!(
                 "project requires engine {} but current engine is {}",
                 self.engine,
-                env!("CARGO_PKG_VERSION")
+                crate::ENGINE_VERSION
             );
         }
         validate_relative_path(&self.scene, "scene")?;
+        self.build.validate()?;
         for (id, dependency) in &self.dependencies {
             crate::profile::validate_version_requirement(&dependency.version)
                 .with_context(|| format!("dependency '{id}' has an invalid version requirement"))?;
@@ -110,10 +327,13 @@ impl GameProject {
         Ok(root.join(&self.scene))
     }
 
-    pub fn lock_value(&self) -> anyhow::Result<Value> {
+    pub fn lock_value(
+        &self,
+        registry: &crate::profile::PluginRegistrySource,
+    ) -> anyhow::Result<Value> {
         let effective = self
             .profile()?
-            .resolve(&crate::profile::Target::current())?;
+            .resolve(&crate::profile::Target::current(), registry)?;
         let plugins: serde_json::Map<String, Value> = effective
             .manifests()
             .map(|manifest| {
@@ -139,30 +359,46 @@ impl GameProject {
         }))
     }
 
-    pub fn write_lockfile(&self, root: &Path) -> anyhow::Result<()> {
-        let value = self.lock_value()?;
+    pub fn write_lockfile(
+        &self,
+        root: &Path,
+        registry: &crate::profile::PluginRegistrySource,
+    ) -> anyhow::Result<()> {
+        let value = self.lock_value(registry)?;
         let path = root.join("moni.lock");
         if path.is_file() {
             fs::copy(&path, root.join("moni.lock.backup"))?;
         }
-        fs::write(path, serde_json::to_string_pretty(&value)? + "\n")?;
+        crate::workspace::write_file_atomic(
+            &path,
+            &(serde_json::to_string_pretty(&value)? + "\n"),
+        )?;
         Ok(())
     }
 
-    pub fn rollback_lockfile(&self, root: &Path) -> anyhow::Result<()> {
+    pub fn rollback_lockfile(
+        &self,
+        root: &Path,
+        registry: &crate::profile::PluginRegistrySource,
+    ) -> anyhow::Result<()> {
         let backup = root.join("moni.lock.backup");
         if !backup.is_file() {
             bail!("no lockfile backup exists");
         }
         fs::copy(&backup, root.join("moni.lock"))?;
-        self.check_lockfile(root)
+        self.check_lockfile(root, registry)
     }
 
-    pub fn permission_diff(&self, root: &Path) -> anyhow::Result<Value> {
-        let expected = self.lock_value()?;
+    pub fn permission_diff(
+        &self,
+        root: &Path,
+        registry: &crate::profile::PluginRegistrySource,
+    ) -> anyhow::Result<Value> {
+        let expected = self.lock_value(registry)?;
         let path = root.join("moni.lock");
         let actual: Value = if path.is_file() {
-            serde_json::from_str(&fs::read_to_string(path)?)?
+            serde_json::from_str(&fs::read_to_string(&path)?)
+                .with_context(|| format!("could not parse lockfile {}", path.display()))?
         } else {
             json!({ "plugins": {} })
         };
@@ -196,12 +432,17 @@ impl GameProject {
         Ok(json!({ "added": added, "removed": removed }))
     }
 
-    pub fn check_lockfile(&self, root: &Path) -> anyhow::Result<()> {
+    pub fn check_lockfile(
+        &self,
+        root: &Path,
+        registry: &crate::profile::PluginRegistrySource,
+    ) -> anyhow::Result<()> {
         let path = root.join("moni.lock");
         let contents = fs::read_to_string(&path)
             .with_context(|| format!("could not read project lockfile {}", path.display()))?;
-        let actual: Value = serde_json::from_str(&contents)?;
-        let expected = self.lock_value()?;
+        let actual: Value = serde_json::from_str(&contents)
+            .with_context(|| format!("could not parse lockfile {}", path.display()))?;
+        let expected = self.lock_value(registry)?;
         if actual != expected {
             bail!("moni.lock is stale or incompatible; run moni doctor --update-lock");
         }
@@ -261,15 +502,7 @@ fn validate_relative_path(value: &str, field: &str) -> anyhow::Result<()> {
     if value.is_empty() {
         bail!("project {field} path must not be empty");
     }
-    let path = Path::new(value);
-    if path.is_absolute()
-        || path.components().any(|component| {
-            matches!(
-                component,
-                Component::Prefix(_) | Component::RootDir | Component::ParentDir
-            )
-        })
-    {
+    if !crate::workspace::is_workspace_relative(value) {
         bail!("project {field} path must stay inside the project");
     }
     Ok(())
@@ -278,6 +511,63 @@ fn validate_relative_path(value: &str, field: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test manifest table: tests may name concrete plugins; production code
+    /// goes through the composition root's table.
+    fn test_registry() -> crate::profile::PluginRegistrySource {
+        static MANIFESTS: std::sync::OnceLock<Vec<crate::profile::PluginManifest>> =
+            std::sync::OnceLock::new();
+        crate::profile::PluginRegistrySource::new(MANIFESTS.get_or_init(|| {
+            let module = |domain: crate::profile::ModuleDomain| crate::profile::ModuleDescriptor {
+                domain,
+                platforms: vec![],
+                architectures: vec![],
+                configurations: vec![],
+            };
+            vec![
+                crate::profile::PluginManifest {
+                    id: "core.scripting".into(),
+                    version: "0.1.0".into(),
+                    api_version: crate::profile::PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec!["script.execute".into()],
+                    resources: vec![],
+                    modules: vec![module(crate::profile::ModuleDomain::Runtime)],
+                },
+                crate::profile::PluginManifest {
+                    id: "core.simulation".into(),
+                    version: "0.1.0".into(),
+                    api_version: crate::profile::PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec!["script.execute".into()],
+                    resources: vec![],
+                    modules: vec![module(crate::profile::ModuleDomain::Runtime)],
+                },
+                crate::profile::PluginManifest {
+                    id: "core.render".into(),
+                    version: "0.1.0".into(),
+                    api_version: crate::profile::PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec!["gpu.create".into()],
+                    resources: vec![],
+                    modules: vec![module(crate::profile::ModuleDomain::Runtime)],
+                },
+                crate::profile::PluginManifest {
+                    id: "core.fbx".into(),
+                    version: "0.1.0".into(),
+                    api_version: crate::profile::PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec!["asset.read.workspace".into()],
+                    resources: vec![],
+                    modules: vec![module(crate::profile::ModuleDomain::Runtime)],
+                },
+            ]
+        }))
+    }
 
     fn sample_project() -> GameProject {
         GameProject {
@@ -290,41 +580,173 @@ mod tests {
             plugins: Vec::new(),
             patches: Vec::new(),
             dependencies: BTreeMap::new(),
+            build: BuildSettings::default(),
         }
     }
 
+    #[test]
+    fn build_settings_default_and_validate() {
+        // A project without a `build` section parses with the defaults.
+        let mut project = sample_project();
+        project.build = BuildSettings::default();
+        project.validate().expect("defaults are valid");
+        assert_eq!(project.build.targets, vec![crate::build::TARGET]);
+        assert_eq!(project.build.configuration, "release");
+        assert_eq!(project.build.installer, "msix");
+        assert_eq!(project.build.product_name("sample"), "sample");
+        assert_eq!(project.build.product_version(), "0.1.0");
+        assert_eq!(project.build.msix_version().expect("version"), "0.1.0.0");
+
+        let json = serde_json::to_value(&project).expect("serialize");
+        assert!(json.get("build").is_some(), "the build section is written");
+        let parsed: GameProject = serde_json::from_value(json).expect("parse");
+        assert_eq!(parsed.build, BuildSettings::default());
+
+        let mut without = serde_json::to_value(&project).expect("serialize");
+        without.as_object_mut().expect("object").remove("build");
+        let parsed: GameProject = serde_json::from_value(without).expect("parse");
+        assert_eq!(parsed.build, BuildSettings::default());
+
+        // Overrides are honoured.
+        project.build.product.name = Some("My Game".to_string());
+        project.build.product.version = Some("1.2.3".to_string());
+        project.build.configuration = "shipping".to_string();
+        project.build.installer = "none".to_string();
+        project.validate().expect("valid overrides");
+        assert_eq!(project.build.product_name("sample"), "My Game");
+        assert_eq!(project.build.msix_version().expect("version"), "1.2.3.0");
+
+        // Invalid values are rejected with a message naming the field.
+        let mut broken = sample_project();
+        broken.build.targets = vec!["linux-arm64".to_string()];
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("target")
+        );
+        let mut broken = sample_project();
+        broken.build.configuration = "debug".to_string();
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("configuration")
+        );
+        let mut broken = sample_project();
+        broken.build.installer = "dmg".to_string();
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("installer")
+        );
+        let mut broken = sample_project();
+        broken.build.installer = "none".to_string();
+        broken.build.update_url = Some("https://example.com/game.appinstaller".to_string());
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("updateUrl")
+        );
+        let mut broken = sample_project();
+        broken.build.product.version = Some("one.two.three".to_string());
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("version")
+        );
+        let mut broken = sample_project();
+        broken.build.product.version = Some("70000.0.0".to_string());
+        assert!(broken.validate().unwrap_err().to_string().contains("65535"));
+        let mut broken = sample_project();
+        broken.build.product.icon = Some("../logo.ico".to_string());
+        assert!(broken.validate().unwrap_err().to_string().contains("icon"));
+        let mut broken = sample_project();
+        broken.build.product.icon = Some("assets/logo.png".to_string());
+        assert!(broken.validate().unwrap_err().to_string().contains(".ico"));
+        let mut broken = sample_project();
+        broken.build.content.include = Vec::new();
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("include")
+        );
+        let mut broken = sample_project();
+        broken.build.content.include = vec!["scenes/**".to_string(), "[invalid".to_string()];
+        assert!(
+            broken
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("include")
+        );
+        assert!(serde_json::from_value::<BuildSettings>(json!({ "unknown": 1 })).is_err());
+    }
+
+    #[test]
+    fn content_matchers_follow_include_and_exclude_globs() {
+        let mut settings = BuildSettings::default();
+        settings.content.exclude = vec!["assets/**/source/**".to_string(), "**/*.psd".to_string()];
+        let (include, exclude) = settings.content_matchers().expect("compile");
+        let is_content = |path: &str| include.is_match(path) && !exclude.is_match(path);
+        assert!(is_content("scenes/main.mnsc"));
+        assert!(is_content("scripts/ui/panel.ts"));
+        assert!(is_content("assets/models/hero.fbx"));
+        assert!(!is_content("game.mngp"), "project files are not content");
+        assert!(
+            !is_content("scriptsx/other.ts"),
+            "globs do not cross separators"
+        );
+        assert!(!is_content("assets/textures/source/rock.psd"));
+        assert!(
+            !is_content("assets/concept.psd"),
+            "exclude wins over include"
+        );
+    }
+
+    /// A fresh scratch directory inside the crate's ignored target directory.
     fn temp_root(label: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("moni-project-test-{label}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create temp root");
-        root
+        crate::scratch::scratch_dir(Path::new(env!("CARGO_MANIFEST_DIR")), label)
     }
 
     #[test]
     fn lockfile_roundtrip_detects_drift_and_rolls_back() {
         let project = sample_project();
         let root = temp_root("lockfile");
-        project.write_lockfile(&root).expect("write lockfile");
         project
-            .write_lockfile(&root)
+            .write_lockfile(&root, &test_registry())
+            .expect("write lockfile");
+        project
+            .write_lockfile(&root, &test_registry())
             .expect("rewrite creates a backup");
         project
-            .check_lockfile(&root)
+            .check_lockfile(&root, &test_registry())
             .expect("fresh lockfile passes");
 
-        let mut drifted = project.lock_value().expect("lock value");
+        let mut drifted = project.lock_value(&test_registry()).expect("lock value");
         drifted["plugins"]["core.render"]["permissions"] = json!([]);
         fs::write(
             root.join("moni.lock"),
             serde_json::to_string_pretty(&drifted).expect("serialize drift") + "\n",
         )
         .expect("write drifted lockfile");
-        assert!(project.check_lockfile(&root).is_err());
+        assert!(project.check_lockfile(&root, &test_registry()).is_err());
 
-        project.rollback_lockfile(&root).expect("rollback");
         project
-            .check_lockfile(&root)
+            .rollback_lockfile(&root, &test_registry())
+            .expect("rollback");
+        project
+            .check_lockfile(&root, &test_registry())
             .expect("rollback restores the lockfile");
         let _ = fs::remove_dir_all(&root);
     }
@@ -333,14 +755,16 @@ mod tests {
     fn permission_diff_reports_added_permissions() {
         let project = sample_project();
         let root = temp_root("diff");
-        let mut stale = project.lock_value().expect("lock value");
+        let mut stale = project.lock_value(&test_registry()).expect("lock value");
         stale["plugins"]["core.render"]["permissions"] = json!([]);
         fs::write(
             root.join("moni.lock"),
             serde_json::to_string_pretty(&stale).expect("serialize stale") + "\n",
         )
         .expect("write stale lockfile");
-        let diff = project.permission_diff(&root).expect("permission diff");
+        let diff = project
+            .permission_diff(&root, &test_registry())
+            .expect("permission diff");
         let added = diff["added"]["core.render"].as_array().expect("added list");
         assert!(
             added.contains(&json!("gpu.create")),
@@ -371,7 +795,7 @@ mod tests {
         let effective = sample_project()
             .profile()
             .expect("default profile")
-            .resolve(&crate::profile::Target::current())
+            .resolve(&crate::profile::Target::current(), &test_registry())
             .expect("resolve default");
 
         let mut project = sample_project();

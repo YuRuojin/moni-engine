@@ -8,15 +8,21 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::components::ComponentDescriptor;
-use crate::engine::{ComponentMigrator, Engine, EngineError, Event, World};
+use crate::engine::{
+    Command, ComponentMigrator, Engine, EngineError, EntityId, Event, ScriptRuntime,
+    ScriptTickOutput, World,
+};
 
 pub const MAX_SYSTEM_TASKS: usize = 1_024;
 
 /// Well-known plugin IDs. Core and the composition root share these string
 /// contracts without sharing concrete types.
+pub const CORE_SCRIPTING: &str = "core.scripting";
 pub const CORE_SIMULATION: &str = "core.simulation";
 pub const CORE_RENDER: &str = "core.render";
 pub const CORE_FBX: &str = "core.fbx";
+/// Service name of the scripting runtime, provided by `core.scripting`.
+pub const SCRIPT_RUNTIME_SERVICE: &str = "script.runtime";
 pub const CORE_EDITOR: &str = "core.editor";
 
 /// Outcome of a render pass, reported back to the host without exposing any
@@ -58,6 +64,13 @@ pub trait RenderPluginApi {
     fn loaded_mesh_vertices(&self) -> usize;
     fn gpu_timestamps_supported(&self) -> bool;
     fn take_gpu_samples(&mut self) -> Vec<(f32, f32)>;
+    /// Toggles runtime GPU timestamp sampling. The timestamp resources are
+    /// created when the device is configured; sampling (query writes,
+    /// resolve copies, and readback mapping) only runs while enabled, so a
+    /// renderer never performs GPU synchronization reads by default.
+    fn set_gpu_sampling(&mut self, enabled: bool) {
+        let _ = enabled;
+    }
     fn set_overlay_quads(&mut self, quads: Vec<OverlayQuad>);
     fn capture_next(&mut self, path: PathBuf);
     /// Hands one editor UI frame to the render plugin, which composites it as
@@ -78,12 +91,25 @@ pub trait RenderPluginApi {
         let _ = visible;
         false
     }
+    /// Switches the content source mesh assets are loaded from (the editor
+    /// opened another project). Every asset loaded from the previous source
+    /// is dropped. Returns `true` when a running renderer accepted the
+    /// switch; plugins without asset loading keep the `false` default.
+    fn replace_content_source(&mut self, content: crate::content::SharedContent) -> bool {
+        let _ = content;
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SystemStage {
     Startup,
+    /// Systems that make up one logic tick: scripts and gameplay logic.
     FixedUpdate,
+    /// Systems that close the logic tick after every `FixedUpdate` system
+    /// ran. The simulation provider advances the tick counter here, so it
+    /// never has to name or order another plugin's system.
+    LateUpdate,
     Render,
     Shutdown,
 }
@@ -142,6 +168,7 @@ pub struct SystemDescriptor {
 
 #[derive(Debug)]
 pub struct PluginError {
+    code: String,
     message: String,
     details: Option<Value>,
 }
@@ -149,6 +176,17 @@ pub struct PluginError {
 impl PluginError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
+            code: "plugin_error".to_string(),
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// Creates an error with an explicit protocol code so plugin-produced
+    /// failures keep the same error-code contract as kernel errors.
+    pub fn with_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
             message: message.into(),
             details: None,
         }
@@ -159,6 +197,10 @@ impl PluginError {
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
+    }
+
+    pub fn code(&self) -> &str {
+        &self.code
     }
 
     pub fn details(&self) -> Option<&Value> {
@@ -177,8 +219,9 @@ impl Error for PluginError {}
 impl From<EngineError> for PluginError {
     fn from(error: EngineError) -> Self {
         Self {
+            code: error.code,
             message: error.message,
-            details: None,
+            details: error.details,
         }
     }
 }
@@ -318,8 +361,53 @@ impl ServiceRegistry {
         Ok(entry.value.downcast_mut::<T>().expect("type checked above"))
     }
 
+    /// Read-only peek at a service without recording a consumer; used for
+    /// diagnostics such as the script host count.
+    pub fn get<T: Any>(&self, name: &str) -> Option<&T> {
+        self.entries
+            .get(name)
+            .and_then(|entry| entry.value.downcast_ref::<T>())
+    }
+
+    /// Mutable access to a service without recording a consumer, for host
+    /// maintenance such as releasing runtime state.
+    pub(crate) fn get_mut<T: Any>(&mut self, name: &str) -> Option<&mut T> {
+        self.entries
+            .get_mut(name)
+            .and_then(|entry| entry.value.downcast_mut::<T>())
+    }
+
     fn remove_provider(&mut self, provider: &'static str) {
         self.entries.retain(|_, entry| entry.provider != provider);
+    }
+
+    /// Names of every currently provided service, for phase-scoped rollback.
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    /// Mutable access to a provided service without recording a consumer.
+    /// The editor reads the compiler service this way outside a plugin
+    /// context.
+    pub fn query_public<T: Any>(&mut self, name: &str) -> Option<&mut T> {
+        self.entries
+            .get_mut(name)
+            .and_then(|entry| entry.value.downcast_mut::<T>())
+    }
+
+    /// Removes every entry whose name is absent from `keep`; used to strip
+    /// start-phase services while keeping the registration-phase ones after
+    /// a failed start.
+    pub(crate) fn retain_names(&mut self, keep: &BTreeSet<String>) {
+        let added: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|name| !keep.contains(*name))
+            .cloned()
+            .collect();
+        for name in added {
+            self.entries.remove(&name);
+        }
     }
 
     /// Removes the single entry `name` only when `provider` still owns it;
@@ -467,20 +555,21 @@ impl CommandDescriptor {
     }
 }
 
+/// Handler type for plugin commands: the engine is passed at call time and
+/// the return value becomes the command result.
+pub type CommandHandler = Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>;
+
 /// Commands a plugin contributes to the control protocol. Handlers receive
 /// the engine at call time; registration names the owning plugin (in the
 /// descriptor's `owner`) so unregistering removes its commands, and the
 /// descriptor metadata surfaces in capabilities.
 pub struct PluginCommand {
     pub descriptor: CommandDescriptor,
-    handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+    handler: CommandHandler,
 }
 
 impl PluginCommand {
-    pub fn new(
-        descriptor: CommandDescriptor,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
-    ) -> Self {
+    pub fn new(descriptor: CommandDescriptor, handler: CommandHandler) -> Self {
         Self {
             descriptor,
             handler,
@@ -502,7 +591,7 @@ impl PluginCommandRegistry {
         owner: &'static str,
         name: &str,
         schema: Value,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         self.register_descriptor(
             owner,
@@ -521,7 +610,7 @@ impl PluginCommandRegistry {
         owner: &'static str,
         descriptor: CommandDescriptor,
         name: &str,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         if self.commands.contains_key(name) {
             return Err(PluginError::new(format!(
@@ -555,6 +644,26 @@ impl PluginCommandRegistry {
             .retain(|_, command| command.descriptor.owner != owner);
     }
 
+    /// Names of every currently registered command, for phase-scoped rollback.
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        self.commands.keys().cloned().collect()
+    }
+
+    /// Removes every command whose name is absent from `keep`; used to strip
+    /// start-phase commands while keeping the registration-phase ones after
+    /// a failed start.
+    pub(crate) fn retain_names(&mut self, keep: &BTreeSet<String>) {
+        let added: Vec<String> = self
+            .commands
+            .keys()
+            .filter(|name| !keep.contains(*name))
+            .cloned()
+            .collect();
+        for name in added {
+            self.commands.remove(&name);
+        }
+    }
+
     /// Removes the single command `name` only when `owner` still owns it;
     /// used for precise register-phase rollback.
     fn remove_owner_entry(&mut self, owner: &'static str, name: &str) {
@@ -579,6 +688,9 @@ impl PluginCommandRegistry {
                 format!("unknown command '{name}'"),
             ));
         };
+        // The registered args schema is the argument contract; mismatched
+        // arguments fail with invalid_arguments before the handler runs.
+        crate::protocol::validate_args_schema(&command.descriptor.args_schema, args)?;
         (command.handler)(engine, args)
     }
 
@@ -625,26 +737,84 @@ impl PluginContext<'_> {
         Ok(self.engine.world_mut())
     }
 
-    /// Drives `count` fixed simulation ticks, which advances scripts and
-    /// applies their commands. Requires declared write access to World and
-    /// Scripts.
-    pub fn run_ticks(&mut self, count: u64) -> Result<Value, PluginError> {
+    /// Completes one logic tick: the tick counter moves on, the revision
+    /// follows, and one `simulation_stepped` event records the tick.
+    /// Requires a declared World write.
+    pub fn advance_tick(&mut self) -> Result<(), PluginError> {
         if !self.access.world_write {
             return Err(access_denied(self.plugin_id, "write(world)"));
         }
+        self.engine.advance_tick();
+        let current_tick = self.engine.world().tick;
+        self.engine.push_event(Event::SimulationStepped {
+            ticks: 1,
+            current_tick,
+        });
+        Ok(())
+    }
+
+    /// Clears the registered script runtime's hosts. Requires a declared
+    /// Scripts write access and a registered scripting provider.
+    pub fn shutdown_scripts(&mut self) -> Result<(), PluginError> {
         if !self.access.scripts_write {
             return Err(access_denied(self.plugin_id, "write(scripts)"));
         }
-        self.engine
-            .step(count)
-            .map_err(|error| PluginError::new(format!("could not advance simulation: {error}")))
+        self.clear_script_runtime()
     }
 
-    /// Clears script runtime state. Requires a declared Scripts write.
-    pub fn shutdown_scripts(&mut self) {
-        if self.access.scripts_write {
-            self.engine.shutdown_runtime();
+    /// Drives the registered script runtime against the world in one call:
+    /// the runtime lives in the service registry while the world lives inside
+    /// the engine, so the combined mutable borrow is only possible here.
+    /// Records this plugin as the runtime's consumer. A missing provider or
+    /// a type mismatch is an error, never a silent no-op.
+    pub fn tick_script_runtime(
+        &mut self,
+        tick: u64,
+        dt: f64,
+    ) -> Result<ScriptTickOutput, PluginError> {
+        let runtime = self
+            .services
+            .query_mut::<Box<dyn ScriptRuntime>>(self.plugin_id, SCRIPT_RUNTIME_SERVICE)?;
+        Ok(runtime.tick(self.engine.world_mut(), tick, dt))
+    }
+
+    /// Clears the registered script runtime's hosts (world replaced).
+    pub fn clear_script_runtime(&mut self) -> Result<(), PluginError> {
+        self.services
+            .query_mut::<Box<dyn ScriptRuntime>>(self.plugin_id, SCRIPT_RUNTIME_SERVICE)?
+            .clear();
+        Ok(())
+    }
+
+    /// The registered script runtime's host count, or 0 without one.
+    pub fn script_host_count(&self) -> usize {
+        self.services
+            .get::<Box<dyn ScriptRuntime>>(SCRIPT_RUNTIME_SERVICE)
+            .map(|runtime| runtime.host_count())
+            .unwrap_or(0)
+    }
+
+    /// Applies one script-produced command through the engine command path,
+    /// converting failures into the script-command-rejected event.
+    pub fn apply_script_command(&mut self, origin: EntityId, command: Command) {
+        if let Err(error) = self.engine.apply(command) {
+            self.engine.push_event(Event::ScriptCommandRejected {
+                entity: origin,
+                code: error.code,
+                message: error.message,
+            });
         }
+    }
+
+    /// Extends the engine's event queue with script-produced events.
+    pub fn absorb_script_events(&mut self, events: impl IntoIterator<Item = Event>) {
+        self.engine.extend_events(events);
+    }
+
+    /// The engine's world generation, which changes only when the whole
+    /// world is replaced (`reset` or `load_world`).
+    pub fn world_generation(&self) -> u64 {
+        self.engine.world_generation()
     }
 
     /// Publishes a typed service under `name`. Fails if another provider
@@ -664,7 +834,7 @@ impl PluginContext<'_> {
         &mut self,
         name: &str,
         schema: Value,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         self.commands
             .register(self.plugin_id, name, schema, handler)
@@ -677,7 +847,7 @@ impl PluginContext<'_> {
         &mut self,
         descriptor: CommandDescriptor,
         name: &str,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         self.commands
             .register_descriptor(self.plugin_id, descriptor, name, handler)
@@ -741,7 +911,7 @@ impl PluginRegistry<'_> {
         &mut self,
         name: &str,
         schema: Value,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         self.commands
             .register(self.plugin_id, name, schema, handler)?;
@@ -757,7 +927,7 @@ impl PluginRegistry<'_> {
         &mut self,
         descriptor: CommandDescriptor,
         name: &str,
-        handler: Box<dyn FnMut(&mut Engine, &Value) -> Result<Value, EngineError>>,
+        handler: CommandHandler,
     ) -> Result<(), PluginError> {
         self.commands
             .register_descriptor(self.plugin_id, descriptor, name, handler)?;
@@ -784,9 +954,12 @@ impl PluginRegistry<'_> {
 }
 
 fn access_denied(plugin_id: &str, access: &str) -> PluginError {
-    PluginError::new(format!(
-        "plugin '{plugin_id}' lacks required access '{access}'; declare it on the owning system"
-    ))
+    PluginError::with_code(
+        "permission_denied",
+        format!(
+            "plugin '{plugin_id}' lacks required access '{access}'; declare it on the owning system"
+        ),
+    )
 }
 
 pub trait Plugin: Any {
@@ -991,13 +1164,15 @@ impl PluginHost {
         // state so a rejected declaration cannot leave partial schedules.
         let mut combined = self.systems.clone();
         combined.extend(systems);
-        if let Err(error) = validate_schedule(&combined) {
-            return Err(error);
-        }
+        validate_schedule(&combined)?;
         self.systems = combined;
         // Snapshot the engine so a failed start cannot leave world
-        // modifications, events, or a moved revision behind.
+        // modifications, events, or a moved revision behind, and record the
+        // service/command names so start-phase additions can be stripped
+        // without touching registration-phase contributions.
         let snapshot = self.engine.snapshot();
+        let services_before = self.services.names();
+        let commands_before = self.commands.names();
         let start_result = {
             let plugin = self.plugins.get_mut(id).expect("checked above");
             let mut context = PluginContext {
@@ -1024,12 +1199,13 @@ impl PluginHost {
                 plugin.stop(&mut context);
             }
             self.engine.restore(snapshot);
-            self.services.remove_provider(id);
-            self.commands.remove_owner(id);
-            self.revoke_contributions(id);
-            self.contributions.remove(id);
+            // Mirror stop_plugin: registration-phase contributions
+            // (components, services, commands, migrators) and granted
+            // permissions remain, so callers can retry or unregister
+            // deliberately; only start-phase additions are stripped.
+            self.services.retain_names(&services_before);
+            self.commands.retain_names(&commands_before);
             self.systems.retain(|system| system.plugin_id != id);
-            self.permissions.revoke(id);
             self.invalidate_schedule();
             return Err(error);
         }
@@ -1268,6 +1444,14 @@ impl PluginHost {
         self.services.descriptions()
     }
 
+    /// Mutable access to a provided service by type, without recording a
+    /// consumer. Frontends such as the editor read the compiler service this
+    /// way; plugins use [`PluginContext::service`] so the dependency edge is
+    /// recorded.
+    pub fn service_mut<T: Any>(&mut self, name: &str) -> Option<&mut T> {
+        self.services.query_public::<T>(name)
+    }
+
     /// Plugin-registered commands as (name, descriptor) pairs.
     pub fn plugin_command_descriptions(&self) -> Vec<(String, &CommandDescriptor)> {
         self.commands.descriptions()
@@ -1394,8 +1578,32 @@ impl PluginHost {
         self.schedule_valid = false;
     }
 
+    /// The registered script runtime's host count, read from the scripting
+    /// service (0 while no scripting plugin provides one).
     pub fn script_host_count(&self) -> usize {
-        self.engine.script_host_count()
+        self.services
+            .get::<Box<dyn ScriptRuntime>>(SCRIPT_RUNTIME_SERVICE)
+            .map(|runtime| runtime.host_count())
+            .unwrap_or(0)
+    }
+
+    /// The registered script runtime's resource limits, for capability
+    /// reporting; `None` while no scripting plugin provides a runtime.
+    pub fn script_runtime_limits(&self) -> Option<Value> {
+        self.services
+            .get::<Box<dyn ScriptRuntime>>(SCRIPT_RUNTIME_SERVICE)
+            .map(|runtime| runtime.limits())
+    }
+
+    /// Releases every script host of the registered runtime (there is
+    /// nothing to release while no scripting plugin provides one).
+    pub fn clear_script_runtime(&mut self) {
+        if let Some(runtime) = self
+            .services
+            .get_mut::<Box<dyn ScriptRuntime>>(SCRIPT_RUNTIME_SERVICE)
+        {
+            runtime.clear();
+        }
     }
 
     pub fn has_plugin(&self, id: &str) -> bool {
@@ -1422,7 +1630,12 @@ impl PluginHost {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        for plugin in self.plugins.values_mut() {
+        for (id, plugin) in self.plugins.iter_mut() {
+            // Registered-but-unstarted plugins never acquired runtime
+            // resources, so they have nothing to resize.
+            if !self.started.contains(id) {
+                continue;
+            }
             plugin.resize(width, height);
         }
     }
@@ -1450,6 +1663,13 @@ impl PluginHost {
                 });
             }
         }
+        // Components and migrators live in the engine registry, which the
+        // container clears below do not touch; revoke every recorded
+        // contribution so the engine registry is empty after shutdown, too.
+        let ids: Vec<&'static str> = self.order.iter().rev().copied().collect();
+        for id in &ids {
+            self.revoke_contributions(id);
+        }
         self.plugins.clear();
         self.order.clear();
         self.started.clear();
@@ -1471,6 +1691,138 @@ impl Drop for PluginHost {
     }
 }
 
+fn validate_schedule(systems: &[SystemDescriptor]) -> Result<(), PluginError> {
+    let mut ids = BTreeMap::new();
+    for system in systems {
+        if ids.insert(system.id, true).is_some() {
+            return Err(PluginError::new(format!(
+                "duplicate system ID '{}'",
+                system.id
+            )));
+        }
+        validate_affinity(system)?;
+        // `after` may name a system owned by another plugin: when that
+        // plugin is not in the current composition the ordering constraint
+        // is vacuous, so an absent reference is tolerated instead of
+        // failing every standalone registration of a dependent plugin.
+        for after in &system.after {
+            if systems.iter().any(|parent| parent.id == *after) {
+                continue;
+            }
+        }
+        let mut access = system.access.clone();
+        access.sort_by_key(|access| access.resource);
+        if access
+            .windows(2)
+            .any(|pair| pair[0].resource == pair[1].resource)
+        {
+            return Err(PluginError::new(format!(
+                "system '{}' declares duplicate resource access",
+                system.id
+            )));
+        }
+    }
+    for (index, left) in systems.iter().enumerate() {
+        for right in systems.iter().skip(index + 1) {
+            if left.stage != right.stage || !accesses_conflict(left, right) {
+                continue;
+            }
+            if !depends_on(systems, left.id, right.id) && !depends_on(systems, right.id, left.id) {
+                return Err(PluginError::new(format!(
+                    "systems '{}' and '{}' have unordered resource conflicts",
+                    left.id, right.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_affinity(system: &SystemDescriptor) -> Result<(), PluginError> {
+    let valid = !matches!(
+        (system.stage, system.affinity),
+        (SystemStage::FixedUpdate, ThreadAffinity::Render)
+            | (SystemStage::LateUpdate, ThreadAffinity::Render)
+            | (SystemStage::Render, ThreadAffinity::Logic)
+    );
+    if valid {
+        Ok(())
+    } else {
+        Err(PluginError::new(format!(
+            "system '{}' has invalid thread affinity for its stage",
+            system.id
+        )))
+    }
+}
+
+fn accesses_conflict(left: &SystemDescriptor, right: &SystemDescriptor) -> bool {
+    left.access.iter().any(|left_access| {
+        right.access.iter().any(|right_access| {
+            left_access.resource == right_access.resource
+                && (left_access.mode == AccessMode::Write || right_access.mode == AccessMode::Write)
+        })
+    })
+}
+
+fn depends_on(systems: &[SystemDescriptor], id: &str, ancestor: &str) -> bool {
+    let mut pending = vec![id];
+    let mut visited = BTreeMap::new();
+    while let Some(current) = pending.pop() {
+        if current == ancestor {
+            return true;
+        }
+        if visited.insert(current, true).is_some() {
+            continue;
+        }
+        if let Some(system) = systems.iter().find(|system| system.id == current) {
+            pending.extend(system.after.iter().copied());
+        }
+    }
+    false
+}
+
+fn sorted_systems(
+    systems: &[SystemDescriptor],
+    stage: SystemStage,
+) -> Result<Vec<SystemDescriptor>, PluginError> {
+    validate_schedule(systems)?;
+    let mut states = BTreeMap::new();
+    let mut output = Vec::new();
+    for system in systems.iter().filter(|system| system.stage == stage) {
+        visit_system(systems, system.id, stage, &mut states, &mut output)?;
+    }
+    Ok(output)
+}
+
+fn visit_system(
+    systems: &[SystemDescriptor],
+    id: &'static str,
+    stage: SystemStage,
+    states: &mut BTreeMap<&'static str, u8>,
+    output: &mut Vec<SystemDescriptor>,
+) -> Result<(), PluginError> {
+    match states.get(id).copied().unwrap_or(0) {
+        2 => return Ok(()),
+        1 => {
+            return Err(PluginError::new(format!(
+                "dependency cycle includes '{id}'"
+            )));
+        }
+        _ => {}
+    }
+    states.insert(id, 1);
+    if let Some(system) = systems.iter().find(|system| system.id == id) {
+        for after in &system.after {
+            visit_system(systems, after, stage, states, output)?;
+        }
+        if system.stage == stage {
+            output.push(system.clone());
+        }
+    }
+    states.insert(id, 2);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1483,17 +1835,13 @@ mod tests {
     fn duplicate_plugin_registration_is_rejected() {
         let mut host = PluginHost::new(Engine::new());
         let permissions = ["script.execute".to_string()];
-        let first =
-            host.register_plugin_with_permissions(Box::new(SimulationPlugin::new()), &permissions);
+        let first = host.register_plugin(Box::new(SimulationPlugin::new()), &permissions);
         assert!(first.is_ok());
-        let second =
-            host.register_plugin_with_permissions(Box::new(SimulationPlugin::new()), &permissions);
+        let second = host.register_plugin(Box::new(SimulationPlugin::new()), &permissions);
         assert!(second.is_err(), "duplicate plugin ID must be rejected");
-        let mut handles = vec![first.expect("first registration")];
-        while let Some(handle) = handles.pop() {
-            let removed = handle.dispose(&mut host).expect("dispose plugin");
-            assert_eq!(removed, vec!["core.simulation"]);
-        }
+        let handle = first.expect("first registration");
+        let removed = handle.dispose(&mut host).expect("dispose plugin");
+        assert_eq!(removed, vec!["core.simulation"]);
         assert!(!host.has_plugin("core.simulation"));
     }
 
@@ -1901,9 +2249,14 @@ mod tests {
 
         fn start(&mut self, context: &mut PluginContext) -> Result<(), PluginError> {
             context.register_command_with(
-                CommandDescriptor::conservative(json!({ "delta": "number" }))
-                    .batchable(true)
-                    .returns_schema(json!(["tick"])),
+                CommandDescriptor::conservative(json!({
+                    "type": "object",
+                    "properties": { "delta": { "type": "number" } },
+                    "required": ["delta"],
+                    "additionalProperties": false,
+                }))
+                .batchable(true)
+                .returns_schema(json!(["tick"])),
                 "test.descriptor.bump",
                 Box::new(|engine, _args| {
                     engine.world_mut().tick += 1;
@@ -1986,30 +2339,110 @@ mod tests {
     }
 
     #[test]
-    fn schedule_cache_follows_registration_changes() {
+    fn plugin_command_args_are_validated_against_the_registered_schema() {
         let mut host = PluginHost::new(Engine::new());
+        host.register_plugin_with_permissions(Box::new(DescriptorPlugin), &[])
+            .expect("registers");
+
+        let error = host
+            .execute_plugin_command("test.descriptor.bump", &json!({}))
+            .expect_err("a missing 'delta' must fail the schema check");
+        assert_eq!(error.code, "invalid_arguments");
+        let details = error.details.expect("details");
+        assert!(
+            details["errors"]
+                .as_array()
+                .expect("error list")
+                .iter()
+                .any(|entry| entry.as_str().expect("error text").contains("delta")),
+            "the schema errors name the failing property: {details}"
+        );
+
+        let error = host
+            .execute_plugin_command("test.descriptor.bump", &json!({ "delta": "soon" }))
+            .expect_err("a non-number 'delta' must fail the schema check");
+        assert_eq!(error.code, "invalid_arguments");
+
+        let error = host
+            .execute_plugin_command(
+                "test.descriptor.bump",
+                &json!({ "delta": 1, "extra": true }),
+            )
+            .expect_err("an unknown property must fail the schema check");
+        assert_eq!(error.code, "invalid_arguments");
+
+        let result = host
+            .execute_plugin_command("test.descriptor.bump", &json!({ "delta": 1 }))
+            .expect("matching arguments execute");
+        assert_eq!(result["tick"], json!(1));
+    }
+
+    #[test]
+    fn schedule_cache_follows_registration_changes() {
+        use crate::test_support::{run_tick, start_scripting};
+        let mut host = PluginHost::new(Engine::new());
+        start_scripting(&mut host);
         host.register_plugin_with_permissions(
             Box::new(SimulationPlugin::new()),
             &["script.execute".to_string()],
         )
         .expect("simulation registers");
-        host.run_stage(SystemStage::FixedUpdate)
-            .expect("first run builds cache");
-        let tick_after_first = host.world().tick;
-        assert_eq!(tick_after_first, 1);
+        run_tick(&mut host);
+        assert_eq!(
+            host.world().tick,
+            1,
+            "the first tick builds the schedule caches"
+        );
 
         // Registering again invalidates the cache but keeps scheduling correct.
-        host.run_stage(SystemStage::FixedUpdate)
-            .expect("second run uses cache");
+        run_tick(&mut host);
         assert_eq!(host.world().tick, 2);
 
         let handle = host
             .register_plugin_with_permissions(Box::new(CommandPlugin), &[])
             .expect("registration invalidates cache");
-        host.run_stage(SystemStage::FixedUpdate)
-            .expect("run after invalidation");
+        run_tick(&mut host);
         assert_eq!(host.world().tick, 3);
         handle.dispose(&mut host).expect("dispose");
+    }
+
+    #[test]
+    fn simulation_refuses_to_start_without_a_started_scripting_provider() {
+        let mut host = PluginHost::new(Engine::new());
+        let permissions = ["script.execute".to_string()];
+        host.register_plugin(Box::new(SimulationPlugin::new()), &permissions)
+            .expect("simulation registers");
+        let error = host
+            .start_plugin(crate::host::CORE_SIMULATION)
+            .expect_err("no scripting provider is registered");
+        assert!(
+            error.to_string().contains("script.runtime"),
+            "the error names the missing service: {error}"
+        );
+        assert!(!host.is_started(crate::host::CORE_SIMULATION));
+
+        let scripting = host
+            .register_plugin(
+                Box::new(crate::test_support::ScriptingFixturePlugin),
+                &permissions,
+            )
+            .expect("scripting registers");
+        let error = host
+            .start_plugin(crate::host::CORE_SIMULATION)
+            .expect_err("the scripting provider is registered but not started");
+        assert!(
+            error.to_string().contains("script.runtime"),
+            "an unstarted provider is rejected as well: {error}"
+        );
+
+        host.start_plugin(crate::host::CORE_SCRIPTING)
+            .expect("scripting starts");
+        host.start_plugin(crate::host::CORE_SIMULATION)
+            .expect("simulation starts once the provider is running");
+
+        // Removing the provider cascades to the plugin that consumes it.
+        scripting.dispose(&mut host).expect("dispose scripting");
+        assert!(!host.has_plugin(crate::host::CORE_SIMULATION));
     }
 
     /// Test descriptor for registration-phase contributions.
@@ -2338,30 +2771,39 @@ mod tests {
         assert_eq!(host.world().tick_rate, 60);
         assert_eq!(host.world().tick, 0);
 
-        // Registration-phase contributions are revoked: component, service,
-        // command, migrator, plus the start-phase runtime service.
+        // The state matches stop_plugin: registration-phase contributions
+        // (component, service, command, migrator) and granted permissions
+        // remain; only the start-phase runtime service is stripped.
         assert!(
             host.engine()
                 .registry()
                 .resolve("test.contrib.health")
-                .is_none(),
-            "contributed component must be removed after failed start"
+                .is_some(),
+            "the contributed component survives a failed start"
         );
-        assert!(host.service_descriptions().is_empty());
-        assert!(host.plugin_command_descriptions().is_empty());
         assert!(
             host.engine()
                 .migrate_component_value("test.contrib.health", json!({ "hp": 5 }), 1, 2,)
-                .is_err(),
-            "contributed migrator must be removed after failed start"
+                .is_ok(),
+            "the contributed migrator survives a failed start"
         );
-
-        // Permissions revoked and systems unscheduled.
+        assert_eq!(
+            host.service_descriptions(),
+            vec![(
+                "test.contrib.state".to_string(),
+                "test.contrib" as &'static str
+            )],
+            "the registration-phase service remains; the start-phase one is stripped"
+        );
+        assert_eq!(host.plugin_command_descriptions().len(), 1);
         assert!(
             host.permissions
                 .require("test.contrib", "test.permission")
-                .is_err()
+                .is_ok(),
+            "granted permissions survive a failed start"
         );
+
+        // Systems unscheduled: the failed plugin runs no stage work.
         host.run_stage(SystemStage::FixedUpdate)
             .expect("stage runs with no systems left");
         assert_eq!(host.world().tick, 0);
@@ -2500,135 +2942,215 @@ mod tests {
         );
         assert!(host.service_descriptions().is_empty());
     }
-}
 
-fn validate_schedule(systems: &[SystemDescriptor]) -> Result<(), PluginError> {
-    let mut ids = BTreeMap::new();
-    for system in systems {
-        if ids.insert(system.id, true).is_some() {
-            return Err(PluginError::new(format!(
-                "duplicate system ID '{}'",
-                system.id
-            )));
+    /// Test double whose FixedUpdate system fails with a kernel error code
+    /// and structured details, exercising the `From<EngineError>` path.
+    struct StageErrorPlugin;
+
+    impl Plugin for StageErrorPlugin {
+        fn id(&self) -> &'static str {
+            "test.stage.error"
         }
-        validate_affinity(system)?;
-        for after in &system.after {
-            let Some(parent) = systems.iter().find(|parent| parent.id == *after) else {
-                return Err(PluginError::new(format!(
-                    "system '{}' depends on unknown system '{after}'",
-                    system.id
-                )));
-            };
-            let _ = parent;
+
+        fn systems(&self) -> Vec<SystemDescriptor> {
+            vec![SystemDescriptor {
+                id: "test.stage.error.fixed_update",
+                plugin_id: "test.stage.error",
+                stage: SystemStage::FixedUpdate,
+                affinity: ThreadAffinity::Logic,
+                after: vec![],
+                access: vec![],
+            }]
         }
-        let mut access = system.access.clone();
-        access.sort_by_key(|access| access.resource);
-        if access
-            .windows(2)
-            .any(|pair| pair[0].resource == pair[1].resource)
-        {
-            return Err(PluginError::new(format!(
-                "system '{}' declares duplicate resource access",
-                system.id
-            )));
+
+        fn start(&mut self, _context: &mut PluginContext) -> Result<(), PluginError> {
+            Ok(())
         }
-    }
-    for (index, left) in systems.iter().enumerate() {
-        for right in systems.iter().skip(index + 1) {
-            if left.stage != right.stage || !accesses_conflict(left, right) {
-                continue;
+
+        fn stop(&mut self, _context: &mut PluginContext) {}
+
+        fn execute(
+            &mut self,
+            stage: SystemStage,
+            _context: &mut PluginContext,
+        ) -> Result<PluginOutput, PluginError> {
+            if stage == SystemStage::FixedUpdate {
+                return Err(EngineError::new("test_stage_boom", "stage failure")
+                    .with_details(json!({ "frame": 7 }))
+                    .into());
             }
-            if !depends_on(systems, left.id, right.id) && !depends_on(systems, right.id, left.id) {
-                return Err(PluginError::new(format!(
-                    "systems '{}' and '{}' have unordered resource conflicts",
-                    left.id, right.id
-                )));
-            }
+            Ok(PluginOutput::None)
         }
-    }
-    Ok(())
-}
 
-fn validate_affinity(system: &SystemDescriptor) -> Result<(), PluginError> {
-    let valid = !matches!(
-        (system.stage, system.affinity),
-        (SystemStage::FixedUpdate, ThreadAffinity::Render)
-            | (SystemStage::Render, ThreadAffinity::Logic)
-    );
-    if valid {
-        Ok(())
-    } else {
-        Err(PluginError::new(format!(
-            "system '{}' has invalid thread affinity for its stage",
-            system.id
-        )))
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
     }
-}
 
-fn accesses_conflict(left: &SystemDescriptor, right: &SystemDescriptor) -> bool {
-    left.access.iter().any(|left_access| {
-        right.access.iter().any(|right_access| {
-            left_access.resource == right_access.resource
-                && (left_access.mode == AccessMode::Write || right_access.mode == AccessMode::Write)
-        })
-    })
-}
+    #[test]
+    fn plugin_errors_preserve_kernel_code_and_details() {
+        let mut host = PluginHost::new(Engine::new());
+        let handle = host
+            .register_plugin(Box::new(StageErrorPlugin), &[])
+            .expect("register");
+        host.start_plugin("test.stage.error").expect("start");
+        let error = host
+            .run_stage(SystemStage::FixedUpdate)
+            .expect_err("the stage system fails");
+        assert_eq!(
+            error.code(),
+            "test_stage_boom",
+            "kernel code survives the PluginError round trip"
+        );
+        assert_eq!(error.details(), Some(&json!({ "frame": 7 })));
+        handle.dispose(&mut host).expect("dispose");
+    }
 
-fn depends_on(systems: &[SystemDescriptor], id: &str, ancestor: &str) -> bool {
-    let mut pending = vec![id];
-    let mut visited = BTreeMap::new();
-    while let Some(current) = pending.pop() {
-        if current == ancestor {
-            return true;
-        }
-        if visited.insert(current, true).is_some() {
-            continue;
-        }
-        if let Some(system) = systems.iter().find(|system| system.id == current) {
-            pending.extend(system.after.iter().copied());
-        }
+    /// Test double that counts resize calls so tests can observe forwarding.
+    struct ResizeTrackingPlugin {
+        resize_calls: usize,
     }
-    false
-}
 
-fn sorted_systems(
-    systems: &[SystemDescriptor],
-    stage: SystemStage,
-) -> Result<Vec<SystemDescriptor>, PluginError> {
-    validate_schedule(systems)?;
-    let mut states = BTreeMap::new();
-    let mut output = Vec::new();
-    for system in systems.iter().filter(|system| system.stage == stage) {
-        visit_system(systems, system.id, stage, &mut states, &mut output)?;
-    }
-    Ok(output)
-}
+    impl Plugin for ResizeTrackingPlugin {
+        fn id(&self) -> &'static str {
+            "test.resize"
+        }
 
-fn visit_system(
-    systems: &[SystemDescriptor],
-    id: &'static str,
-    stage: SystemStage,
-    states: &mut BTreeMap<&'static str, u8>,
-    output: &mut Vec<SystemDescriptor>,
-) -> Result<(), PluginError> {
-    match states.get(id).copied().unwrap_or(0) {
-        2 => return Ok(()),
-        1 => {
-            return Err(PluginError::new(format!(
-                "dependency cycle includes '{id}'"
-            )));
+        fn systems(&self) -> Vec<SystemDescriptor> {
+            Vec::new()
         }
-        _ => {}
+
+        fn start(&mut self, _context: &mut PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn stop(&mut self, _context: &mut PluginContext) {}
+
+        fn execute(
+            &mut self,
+            _stage: SystemStage,
+            _context: &mut PluginContext,
+        ) -> Result<PluginOutput, PluginError> {
+            Ok(PluginOutput::None)
+        }
+
+        fn resize(&mut self, _width: u32, _height: u32) {
+            self.resize_calls += 1;
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
     }
-    states.insert(id, 1);
-    if let Some(system) = systems.iter().find(|system| system.id == id) {
-        for after in &system.after {
-            visit_system(systems, after, stage, states, output)?;
-        }
-        if system.stage == stage {
-            output.push(system.clone());
-        }
+
+    #[test]
+    fn resize_only_reaches_started_plugins() {
+        let mut host = PluginHost::new(Engine::new());
+        let handle = host
+            .register_plugin(Box::new(ResizeTrackingPlugin { resize_calls: 0 }), &[])
+            .expect("register");
+        host.resize(100, 50);
+        assert_eq!(
+            host.plugin_mut::<ResizeTrackingPlugin>("test.resize")
+                .expect("plugin exists")
+                .resize_calls,
+            0,
+            "registered-but-unstarted plugins receive no resize"
+        );
+        host.start_plugin("test.resize").expect("start");
+        host.resize(200, 100);
+        assert_eq!(
+            host.plugin_mut::<ResizeTrackingPlugin>("test.resize")
+                .expect("plugin exists")
+                .resize_calls,
+            1,
+            "started plugins receive the resize"
+        );
+        handle.dispose(&mut host).expect("dispose");
     }
-    states.insert(id, 2);
-    Ok(())
+
+    #[test]
+    fn shutdown_revokes_component_and_migrator_contributions() {
+        let mut host = PluginHost::new(Engine::new());
+        let _handle = host
+            .register_plugin(Box::new(ContributionPlugin { fail_start: false }), &[])
+            .expect("register");
+        host.start_plugin("test.contrib").expect("start");
+        assert!(
+            host.engine()
+                .registry()
+                .resolve("test.contrib.health")
+                .is_some(),
+            "the contributed component exists before shutdown"
+        );
+        host.shutdown().expect("shutdown");
+        assert!(
+            host.engine()
+                .registry()
+                .resolve("test.contrib.health")
+                .is_none(),
+            "shutdown revokes contributed components"
+        );
+        assert!(
+            host.engine()
+                .migrate_component_value("test.contrib.health", json!({ "hp": 5 }), 1, 2)
+                .is_err(),
+            "shutdown revokes contributed migrators"
+        );
+    }
+
+    #[test]
+    fn mounted_component_instances_survive_a_failed_start() {
+        let mut host = PluginHost::new(Engine::new());
+        // Plugin A contributes a component, starts, and an entity mounts it.
+        let handle_a = host
+            .register_plugin(Box::new(ContributionPlugin { fail_start: false }), &[])
+            .expect("plugin A registers");
+        host.start_plugin("test.contrib").expect("plugin A starts");
+        host.engine_mut()
+            .apply(Command::Spawn {
+                spec: crate::engine::EntitySpec {
+                    name: Some("mounted".to_string()),
+                    transform: crate::engine::Transform::default(),
+                    sprite: None,
+                    model: None,
+                    script: None,
+                },
+            })
+            .expect("entity spawns");
+        host.engine_mut()
+            .attach_component(1, "test.contrib.health", json!({ "hp": 5 }))
+            .expect("component instance mounts");
+
+        // Plugin B registers cleanly, then fails to start; the rollback must
+        // mirror stop_plugin and leave plugin A's registry contributions and
+        // the mounted instance untouched.
+        let handle_b = host
+            .register_plugin(Box::new(ProviderPlugin { fail_start: true }), &[])
+            .expect("plugin B registers");
+        let error = host
+            .start_plugin("test.provider")
+            .expect_err("plugin B start fails");
+        assert!(error.message.contains("provider start failure"));
+
+        assert!(
+            host.engine()
+                .registry()
+                .resolve("test.contrib.health")
+                .is_some(),
+            "the contributed component schema survives the failed start"
+        );
+        assert_eq!(
+            host.world().entities.get(&1).expect("entity").extensions["test.contrib.health"],
+            json!({ "hp": 5 }),
+            "the mounted component instance survives the failed start"
+        );
+        assert!(host.has_plugin("test.provider"));
+        assert!(!host.is_started("test.provider"));
+        handle_b.dispose(&mut host).expect("dispose plugin B");
+        host.engine_mut()
+            .apply(Command::Despawn { entity: 1 })
+            .expect("despawn the mounted entity");
+        handle_a.dispose(&mut host).expect("dispose plugin A");
+    }
 }

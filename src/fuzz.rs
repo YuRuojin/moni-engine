@@ -1,8 +1,9 @@
 //! Structured in-process fuzzing for the engine's external-input parsers.
 //!
-//! LibFuzzer/cargo-fuzz needs sanitizer runtimes that are unavailable on the
-//! windows-gnu toolchain this engine builds with, so this harness implements
-//! the same discipline directly: seeded deterministic mutations, strict
+//! LibFuzzer/cargo-fuzz requires the nightly toolchain and sanitizer runtimes,
+//! which the stable MSVC toolchain this engine builds with does not provide,
+//! so this harness implements the same discipline directly: seeded
+//! deterministic mutations, strict
 //! invariants per parser, panic catching, and a machine-readable report. The
 //! loop is pure (no filesystem writes) and runs from `cargo test`, making it
 //! a repeatable CI smoke instead of an unbounded hunt.
@@ -56,8 +57,13 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
                     .get(index)
                     .ok_or_else(|| anyhow::anyhow!("--target requires a value"))?
                     .clone();
-                if !matches!(target.as_str(), "all" | "cooked" | "scene" | "fbx") {
-                    bail!("--target must be all, cooked, scene, or fbx");
+                if !matches!(
+                    target.as_str(),
+                    "all" | "cooked" | "snapshot" | "scene" | "protocol" | "lockfile" | "fbx"
+                ) {
+                    bail!(
+                        "--target must be all, cooked, snapshot, scene, protocol, lockfile, or fbx"
+                    );
                 }
             }
             unknown => bail!("unknown fuzz option '{unknown}'"),
@@ -71,9 +77,19 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut prng = Prng(seed);
     let mut outcomes: BTreeMap<&'static str, u64> = BTreeMap::new();
     let targets: Vec<Strategies> = match target.as_str() {
-        "all" => vec![Strategies::Cooked, Strategies::Scene],
+        "all" => vec![
+            Strategies::Cooked,
+            Strategies::Snapshot,
+            Strategies::SceneLoader,
+            Strategies::Protocol,
+            Strategies::Lockfile,
+            Strategies::Fbx,
+        ],
         "cooked" => vec![Strategies::Cooked],
-        "scene" => vec![Strategies::Scene],
+        "snapshot" => vec![Strategies::Snapshot],
+        "scene" => vec![Strategies::SceneLoader],
+        "protocol" => vec![Strategies::Protocol],
+        "lockfile" => vec![Strategies::Lockfile],
         _ => vec![Strategies::Fbx],
     };
     let started = Instant::now();
@@ -151,7 +167,10 @@ impl Prng {
 
 enum Strategies {
     Cooked,
-    Scene,
+    Snapshot,
+    SceneLoader,
+    Protocol,
+    Lockfile,
     Fbx,
 }
 
@@ -159,11 +178,14 @@ impl Strategies {
     fn mutate(&self, prng: &mut Prng) -> Vec<u8> {
         match self {
             Strategies::Cooked => mutate_bytes(&valid_cooked_seed(prng), prng, true),
-            Strategies::Scene => mutate_bytes(
+            Strategies::Snapshot => mutate_bytes(&snapshot_seed(prng), prng, false),
+            Strategies::SceneLoader => mutate_bytes(
                 SCENE_SEEDS[prng.below(SCENE_SEEDS.len())].as_bytes(),
                 prng,
                 false,
             ),
+            Strategies::Protocol => mutate_bytes(&protocol_seed(prng), prng, false),
+            Strategies::Lockfile => mutate_bytes(&lockfile_seed(prng), prng, false),
             Strategies::Fbx => mutate_bytes(&fbx_seed(), prng, false),
         }
     }
@@ -195,9 +217,56 @@ impl Strategies {
                 );
                 Ok(())
             }
-            Strategies::Scene => {
+            // The world-snapshot loader (the protocol snapshot format), with
+            // seeds generated from a real serialized world.
+            Strategies::Snapshot => {
                 let text = String::from_utf8_lossy(candidate);
                 moni_core::scene::load_snapshot(&text).map(|_| ())
+            }
+            // The .mnsc scene loader, fed the committed benchmark scenes and
+            // run through the same content-source path `moni scene` uses.
+            Strategies::SceneLoader => {
+                let source =
+                    crate::bootstrap::Workspace::at("target/testing").map_err(|error| {
+                        std::io::Error::other(format!(
+                            "could not open the fuzz scratch root: {error}"
+                        ))
+                    })?;
+                source
+                    .content()
+                    .write("fuzz-candidate.mnsc", candidate)
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                moni_core::scene::load_scene_from(source.content().as_ref(), "fuzz-candidate.mnsc")
+                    .map(|_| ())
+            }
+            // The NDJSON protocol front door: every candidate line must
+            // produce a response (or a structured error), never a panic.
+            Strategies::Protocol => {
+                let text = String::from_utf8_lossy(candidate);
+                let source: moni_core::content::SharedContent = std::sync::Arc::new(
+                    moni_core::content::DirectoryContentSource::new("target/testing", true)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?,
+                );
+                let mut session = moni_core::session::RuntimeSession::new(
+                    moni_core::engine::Engine::new(),
+                    moni_core::profile::Profile::named("minimal").expect("minimal profile exists"),
+                    source.clone(),
+                    source,
+                );
+                session.handle_line(&text);
+                Ok(())
+            }
+            // The project lockfile: parsing plus the permission diff against
+            // a minimal manifest, the same path `moni doctor` takes.
+            Strategies::Lockfile => {
+                let root = std::path::Path::new("target/testing/fuzz-lockfile");
+                std::fs::create_dir_all(root)?;
+                std::fs::write(root.join("game.mngp"), fuzz_project_manifest().to_string())?;
+                std::fs::write(root.join("moni.lock"), candidate)?;
+                let project = moni_core::project::GameProject::load(root)?;
+                project
+                    .permission_diff(root, &crate::bootstrap::plugin_registry())
+                    .map(|_| ())
             }
             Strategies::Fbx => {
                 let path = std::path::Path::new("target/testing/fuzz-candidate.fbx");
@@ -233,6 +302,77 @@ fn fbx_seed() -> Vec<u8> {
     let mut bytes = FBX_HEADER.to_vec();
     bytes.extend(std::iter::repeat_n(0xA5_u8, 512));
     bytes
+}
+
+/// Builds a real serialized world snapshot whose entity count varies per
+/// call, so the snapshot loader faces genuinely valid baselines.
+fn snapshot_seed(prng: &mut Prng) -> Vec<u8> {
+    let mut engine = moni_core::engine::Engine::new();
+    for index in 0..1 + prng.below(4) {
+        let _ = engine.apply(moni_core::engine::Command::Spawn {
+            spec: moni_core::engine::EntitySpec {
+                name: Some(format!("seed-{index}")),
+                transform: moni_core::engine::Transform::default(),
+                sprite: None,
+                model: None,
+                script: None,
+            },
+        });
+    }
+    serde_json::to_vec(engine.world()).expect("seed snapshot serializes")
+}
+
+/// Well-formed NDJSON request lines covering the built-in command shapes.
+fn protocol_seed(prng: &mut Prng) -> Vec<u8> {
+    let seeds: Vec<String> = vec![
+        serde_json::json!({ "id": 1, "command": "spawn", "args": { "name": "fuzz" } }).to_string(),
+        serde_json::json!({ "id": 2, "command": "snapshot", "args": {} }).to_string(),
+        serde_json::json!({ "id": 3, "command": "batch", "args": { "requests": [
+            { "command": "snapshot", "args": {} }
+        ] } })
+        .to_string(),
+        serde_json::json!({ "id": 4, "command": "attach_script", "args": {
+            "entity": 1, "source": "function onTick(ctx, dt) { }"
+        } })
+        .to_string(),
+        serde_json::json!({ "id": 5, "command": "set_transform", "args": {
+            "entity": 1, "transform": { "x": 1.0, "y": 2.0, "rotation": 0.0 }
+        } })
+        .to_string(),
+        serde_json::json!({ "id": 6, "command": "capabilities", "args": {} }).to_string(),
+    ];
+    seeds[prng.below(seeds.len())].clone().into_bytes()
+}
+
+/// A manifest that pairs with the fuzzed lockfile inside the temp project.
+fn fuzz_project_manifest() -> serde_json::Value {
+    serde_json::json!({
+        "format": "moni-game-project",
+        "version": 1,
+        "name": "fuzz-lockfile",
+        "engine": env!("CARGO_PKG_VERSION"),
+        "profile": "minimal",
+        "scene": "scenes/main.mnsc"
+    })
+}
+
+/// A well-formed lockfile whose plugin table varies per call.
+fn lockfile_seed(prng: &mut Prng) -> Vec<u8> {
+    let plugins = ["core.render", "core.simulation", "core.fbx"];
+    let mut table = serde_json::Map::new();
+    for plugin in plugins.iter().take(1 + prng.below(plugins.len())) {
+        table.insert(
+            (*plugin).to_string(),
+            serde_json::json!({ "permissions": [], "version": "0.1.0" }),
+        );
+    }
+    serde_json::json!({
+        "format": "moni-project-lock",
+        "version": 1,
+        "plugins": table,
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// Byte-level mutator. `structured` biases mutations toward the cooked
@@ -310,7 +450,7 @@ fn mutate_bytes(seed: &[u8], prng: &mut Prng, structured: bool) -> Vec<u8> {
         }
         _ => {
             // Replace a random byte with a JSON structural character.
-            let structural = [b'{', b'}', b'[', b']', b'"', b':', b',', b'0'];
+            let structural = *b"{}[]\":,0";
             let at = prng.below(bytes.len());
             bytes[at] = structural[prng.below(structural.len())];
         }

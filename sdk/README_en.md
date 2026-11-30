@@ -37,7 +37,11 @@ The first stage provides version-aligned static Rust interfaces only, with no st
 
 ## Game projects and lockfiles
 
-[Moni game project and lockfile](project-format_en.md) defines `.mngp`, `moni.lock`, and the basic CLI for independent projects.
+[Moni game project and lockfile](project-format_en.md) defines `.mngp` (including its `build` export section), `moni.lock`, and the basic CLI for independent projects.
+
+## Build and export
+
+[Build and export contracts](build_en.md) define the build plan, content sources and content packs, the `build.json` export manifest, the build report, MSIX packaging with Authenticode signing, and engine distribution and installation.
 
 ## Plugin manifests and composition
 
@@ -57,4 +61,4 @@ The first stage provides version-aligned static Rust interfaces only, with no st
 
 ## Current limitations
 
-`.mnsc` v2, v1 migration, the core component registry, and static plugin manifests exist, but external manifest loading, a public SDK crate, stable ABI, code generation, permission enforcement, and dynamic third-party component registration do not.
+`.mnsc` v2, v1 migration, the core component registry, static plugin manifests, and host permission enforcement (implemented in `crates/moni-core/src/host.rs`, contract in [Plugin permissions, integrity, and isolation](security_en.md)) exist, but external manifest loading, a public SDK crate, stable ABI, code generation, and dynamic third-party component registration do not.

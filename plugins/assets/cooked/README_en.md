@@ -2,7 +2,7 @@
 
 [中文](README.md) | English
 
-`.mnec` is Moni's current minimal binary cooked mesh. `mod.rs` provides reading and writing, and `moni-engine cook` converts FBX into it.
+`.mnec` is Moni's current minimal binary cooked mesh. `mod.rs` provides reading and writing, and `moni cook` converts FBX into it.
 
 ## Format
 

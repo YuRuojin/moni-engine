@@ -2,7 +2,7 @@
 
 [中文](profiles.md) | English
 
-`src/profile.rs` provides static plugin manifests, dependency resolution, target filtering, static bundles, profile patches, and effective plugin-tree export. No dynamic registry or dynamic-library ABI is involved.
+`crates/moni-core/src/profile.rs` provides the static manifest contract, dependency resolution, target filtering, profile patches, and effective plugin-tree export. Bundles and named profiles live in [`profiles/profiles.json`](../profiles/README_en.md) (embedded at build time), and the concrete plugin manifests are provided by the composition root's static table (`plugin_manifests` in `src/bootstrap.rs`) through `PluginRegistrySource`; core depends on no plugin crate, and `core.simulation` is provided by core itself. Adding a plugin means adding its manifest and factory to the composition-root table plus the target bundle in the data file. No dynamic registry or dynamic-library ABI is involved.
 
 ## Plugin manifests
 

@@ -11,7 +11,7 @@
 - **Patch**：按声明标识替换配置或插入插件，不修改 bundle 源码。
 - **启动适配器**：只解析命名 profile 并启动宿主，不实现另一条硬编码功能组合。
 
-当前静态组合包括 `minimal`、`default`、`editor`、`headless` 和 `serve`（agent/CLI 控制路径，装配 `core.simulation`）。`base`、`player` 和 `server` 是后续组合方向。`headless` 不挂载窗口、GPU、QuickJS 或 FBX 提供方，而不是维护另一套引擎。详细契约见 [`sdk/profiles.md`](../sdk/profiles.md)。
+当前静态组合包括 `minimal`、`default`、`editor`、`headless` 和 `serve`（agent/CLI 控制路径，装配 `core.scripting` 与 `core.simulation`；`core.simulation` 声明对 `core.scripting` 的必需依赖，停用脚本提供方会使包含仿真提供方的组合解析失败）。bundle、命名 profile 与补丁层（含编辑器的 `editor-tools` 工具插件与渲染配置）定义在本目录的 [`profiles.json`](profiles.json) 中，`crates/moni-core` 在构建期通过 `include_str!` 嵌入该文件并据此解析；修改组合只需要改数据文件与组合根的静态清单表。`base`、`player` 和 `server` 是后续组合方向。`headless` 不挂载窗口、GPU、QuickJS 或 FBX 提供方，而不是维护另一套引擎。详细契约见 [`sdk/profiles.md`](../sdk/profiles.md)。
 
 ## 有序覆盖
 
@@ -25,11 +25,11 @@ profile 只组合能力，不直接调用具体提供方。每项可替换能力
 
 ## 性能与稳定性
 
-- 当前在有效树和实例化层排除未选择插件；Cargo feature、链接级二进制和发布包裁剪尚未实现。
-- `player` 不包含编辑器、Hub 和源资源导入器；`headless` 不初始化窗口或 GPU。
+- 当前在有效树和实例化层排除未选择插件；Cargo feature、链接级二进制和发布包裁剪尚未实现（玩家二进制通过 Cargo feature 排除编辑器与 MCP，见 [`src/README.md`](../src/README.md)）。
+- 导出游戏使用工程声明的 profile：`build.json` 携带解析后的组合，玩家据此实例化；专用 `player` bundle 仍是后续方向。
 - 配置覆盖不得绕过权限、依赖和兼容性校验。
 - 每种 profile 分别测量启动、内存、二进制体积和关闭清理；补丁造成失败时报告具体声明层。
 
 ## 当前限制
 
-已实现静态清单、目标过滤、依赖解析、最小/默认/无头/编辑器 bundles、有序启停 patch、有效树导出和运行时实例化裁剪。尚未实现外部清单加载、动态插件仓库、项目 profile 文件、链接级裁剪或服务器组合。
+已实现静态清单、目标过滤、依赖解析、最小/默认/无头/编辑器/服务 bundles、有序启停 patch、有效树导出和运行时实例化裁剪，以及工程 profile（`game.mngp` 的 `profile`、`plugins`、`patches` 与 CLI `--plugin-config` 走同一路径）。尚未实现外部清单加载、动态插件仓库、链接级裁剪、专用 `player` bundle 或服务器组合。

@@ -62,7 +62,13 @@ cargo run --release -- benchmark --scene 3d --frames 600 --warmup 60 --output ta
 
 ## 独立项目验证
 
-`node testing/template-e2e.cjs` 自动执行完整验收：`moni new` 创建独立 Git 工程、校验结构与锁文件、确认仓库不含引擎绝对路径、`doctor` 与 `profile dump` 在工程目录内通过、`moni run --frames 3` 完成 `npm ci`、TypeScript 构建并实际运行窗口渲染、场景保存为 v2 `.mnsc`。可用 `MONI_E2E_SKIP_RUN=1` 跳过窗口运行，`--keep` 保留工程目录便于检查。锁文件被修改时 doctor 会拒绝，`doctor --update-lock` 修复后再次检查通过。
+`node testing/template-e2e.cjs` 自动执行完整验收：`moni new` 创建独立 Git 工程、校验结构与锁文件、确认仓库不含引擎绝对路径、`doctor` 与 `profile dump` 在工程目录内通过、`moni run --frames 3` 用内嵌编译器产出 `build/main.js` 并实际运行窗口渲染、`moni build` 导出便携目录且玩家 `--check-content` 通过、场景保存为 v2 `.mnsc`。可用 `MONI_E2E_SKIP_RUN=1` 跳过窗口运行，`--keep` 保留工程目录便于检查。锁文件被修改时 doctor 会拒绝，`doctor --update-lock` 修复后再次检查通过。
+
+## 导出验证
+
+`cargo test --test export_e2e` 驱动真实二进制完成导出验收：`moni new` → 修改 `build.installer` → `moni build --dry-run`（只输出计划、不写盘）→ `moni build`（便携目录含 `<标识>.exe`、`content.zip`、`build.json`）→ 从工程外部运行玩家 `--check-content` → 篡改内容包后检查必须失败 → `--reproducible-check` 两次构建内容摘要一致。断言覆盖：`build.json` 的 camelCase 字段、`build/**.js` 在内容索引中且没有 `.ts`、内容条目数一致。
+
+MSIX 打包在安装 Windows SDK 的机器上由 `moni build` 直接验证（`MakeAppx pack`/`unpack`、`signtool verify`）；窗口化的 `--verify`/`--sandbox` 需要交互式桌面，不作为无人值守测试的一部分。玩家在无交互桌面的会话中会因呈现阻塞触发超时（写报告、退出码 2），这是设计行为。
 
 ## Profile 组合验证
 
@@ -83,19 +89,16 @@ npm run test:compat
 npm run test:soak
 ```
 
-`test:compat` 覆盖清单/API、profile 顺序、headless/minimal、权限拒绝、场景迁移、损坏 FBX 进程隔离和两次 golden 像素一致。`test:soak` 默认运行 1200 帧，并在 Windows 采样进程工作集；原始报告位于 `target/testing/soak-report.json`。
+`test:compat` 覆盖清单/API、profile 顺序、headless/minimal、权限拒绝、场景迁移、损坏 FBX 进程隔离和两次 golden 像素一致。`test:soak` 先构建 release 二进制再默认运行 1200 帧，并在 Windows 上按 250 毫秒采样进程工作集；通过条件为并且连接——退出码为 0、采样数至少 4 个、增长不超过 16 MiB 且不超过 25%，采样不足（`MONI_SOAK_MEMORY=0` 或非 Windows）判定为失败；原始报告位于 `target/testing/soak-report.json`。
 
 当前 golden 使用 RGBA 原始像素和 JSON 元数据，不包含跨 GPU 容差图。损坏输入测试是固定烟测，不是持续模糊测试。1200 帧测试是稳定性烟测，不代表长时间发布认证。
 
 ## CI 门禁
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 push 与 main 分支 PR 上运行两个作业：
-
-- ubuntu 完整门禁：`cargo fmt --all --check`、`cargo test --workspace`、`npm ci` + `npm run check`、`cargo build`、兼容性检查的无显示子集（capabilities 契约、默认 profile 依赖顺序、headless/minimal 禁止提供方、场景 v2 往返、损坏输入进程隔离、fuzz 烟测）和无窗口模板 E2E（`new` → `doctor` → 工程内 TypeScript 构建 → 场景往返 → `headless`）。
-- windows 测试对等：`cargo test --workspace`。主开发平台是 Windows，CI 镜像编译/测试对等，不重复 npm 门禁。
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 在 push 与 main 分支 PR 上运行两个作业，均执行 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、玩家无默认特性依赖隔离检查（`moni-player --no-default-features` 不链接 swc）、`npm ci` + `npm run check`、`cargo build`、兼容性检查的无显示子集（[`testing/compat-headless.cjs`](compat-headless.cjs)：capabilities 契约、默认 profile 依赖顺序、headless/minimal 禁止提供方、场景 v2 往返、损坏输入进程隔离、fuzz 烟测）和无窗口模板 E2E（`new` → `doctor` → `moni compile` → 场景往返 → `headless`）。Rust 构建产物经 rust-cache 缓存。Windows 作业同样执行完整的无显示门禁。
 
 GitHub 托管运行器没有显示或 GPU，权限拒绝（winit 事件循环先于权限检查创建）与 golden 渲染（打开编辑器查看器窗口）在 CI 上不可运行，完整 `npm run test:compat` 与 `test:soak` 仍是本地 GPU 机器上的验收门禁。
 
 ## 当前限制
 
-`cargo test` 提供针对性单元测试（profile 实例化回滚、权限授予/撤销、锁文件往返与回滚、路径校验、颜色解析缓存、模板初始化与路径隔离），模板端到端由 `template-e2e.cjs` 与 CI 的无窗口模板 E2E 覆盖；仍无完整第三方兼容认证服务。CPU/GPU 基准、golden 和内存采样已建立，但没有多场景矩阵或跨平台基准；CI 只覆盖无显示路径，显示相关验收留在本地。
+`cargo test` 提供针对性单元测试（profile 实例化回滚、权限授予/撤销、锁文件往返与回滚、路径校验、内容来源越界、内容包确定性与校验、构建计划与命名、导出与其他平台产物、模板初始化与路径隔离），模板与导出端到端由 `template-e2e.cjs`、`export_e2e` 与 CI 的无窗口模板 E2E 覆盖；仍无完整第三方兼容认证服务。CPU/GPU 基准、golden 和内存采样已建立，但没有多场景矩阵、跨平台基准或无显示渲染自检；CI 只覆盖无显示路径，显示相关验收留在本地。

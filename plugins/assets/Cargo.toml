@@ -2,6 +2,7 @@
 name = "moni-assets"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 
 [lib]
 path = "lib.rs"
@@ -9,4 +10,5 @@ path = "lib.rs"
 [dependencies]
 anyhow = "1"
 moni-core = { path = "../../crates/moni-core" }
+tracing = "0.1.44"
 ufbx = "0.11.5"

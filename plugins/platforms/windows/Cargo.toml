@@ -1,0 +1,16 @@
+[package]
+name = "moni-platform-windows"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+description = "Windows export assembly, MSIX packaging, and Authenticode signing"
+
+[lib]
+path = "mod.rs"
+
+[dependencies]
+anyhow = "1"
+moni-core = { path = "../../../crates/moni-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1.44"

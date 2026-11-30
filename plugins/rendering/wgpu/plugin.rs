@@ -24,18 +24,29 @@ pub struct RenderPlugin {
     collect_gpu_timestamps: bool,
     load_fbx_assets: bool,
     hot_reload: bool,
+    /// Where fatal GPU conditions are written; owned by the application.
+    crash_report_dir: Option<PathBuf>,
+    /// Where mesh assets are read from; owned by the composition root.
+    content: moni_core::content::SharedContent,
 }
 
 impl RenderPlugin {
     pub const ID: &'static str = CORE_RENDER;
 
-    pub fn new(collect_gpu_timestamps: bool, load_fbx_assets: bool, hot_reload: bool) -> Self {
+    pub fn new(
+        collect_gpu_timestamps: bool,
+        load_fbx_assets: bool,
+        hot_reload: bool,
+        content: moni_core::content::SharedContent,
+    ) -> Self {
         Self {
             window: None,
             renderer: None,
             collect_gpu_timestamps,
             load_fbx_assets,
             hot_reload,
+            crash_report_dir: None,
+            content,
         }
     }
 
@@ -43,6 +54,12 @@ impl RenderPlugin {
     /// without a window is a clear plugin error instead of a panic.
     pub fn set_window(&mut self, window: Arc<Window>) {
         self.window = Some(window);
+    }
+
+    /// Sets the directory that receives crash reports for fatal GPU
+    /// conditions (device loss with a failed rebuild, uncaptured errors).
+    pub fn set_crash_report_dir(&mut self, directory: PathBuf) {
+        self.crash_report_dir = Some(directory);
     }
 }
 
@@ -72,6 +89,12 @@ impl RenderPluginApi for RenderPlugin {
             .unwrap_or_default()
     }
 
+    fn set_gpu_sampling(&mut self, enabled: bool) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_gpu_sampling(enabled);
+        }
+    }
+
     fn set_overlay_quads(&mut self, quads: Vec<OverlayQuad>) {
         if let Some(renderer) = &mut self.renderer {
             renderer.set_overlay_quads(quads);
@@ -85,15 +108,33 @@ impl RenderPluginApi for RenderPlugin {
     }
 
     fn set_egui_frame(&mut self, frame: &mut dyn Any) -> bool {
-        self.renderer
-            .as_mut()
-            .is_some_and(|renderer| renderer.set_egui_frame(frame))
+        #[cfg(feature = "editor-ui")]
+        {
+            self.renderer
+                .as_mut()
+                .is_some_and(|renderer| renderer.set_egui_frame(frame))
+        }
+        #[cfg(not(feature = "editor-ui"))]
+        {
+            // Built without the editor UI compositor: no UI layer this frame.
+            let _ = frame;
+            false
+        }
     }
 
     fn set_grid_visible(&mut self, visible: bool) -> bool {
         self.renderer
             .as_mut()
             .is_some_and(|renderer| renderer.set_grid_visible(visible))
+    }
+
+    fn replace_content_source(&mut self, content: moni_core::content::SharedContent) -> bool {
+        self.content = content;
+        let content = Arc::clone(&self.content);
+        self.renderer.as_mut().is_some_and(|renderer| {
+            renderer.replace_content_source(content);
+            true
+        })
     }
 }
 
@@ -186,6 +227,8 @@ impl Plugin for RenderPlugin {
                 self.collect_gpu_timestamps,
                 self.load_fbx_assets,
                 self.hot_reload,
+                self.crash_report_dir.clone(),
+                Arc::clone(&self.content),
             )
             .map_err(|error| PluginError::new(format!("{error:#}")))?,
         );
@@ -207,13 +250,54 @@ impl Plugin for RenderPlugin {
                 if self.load_fbx_assets {
                     context.require_from(moni_core::host::CORE_FBX, "asset.read.workspace")?;
                 }
-                let status = self
-                    .renderer
-                    .as_mut()
-                    .ok_or_else(|| PluginError::new("render plugin is not started"))?
-                    .render(context.world()?)
-                    .map_err(|error| PluginError::new(format!("{error:#}")))?;
-                Ok(PluginOutput::Render(status))
+                let world = context.world()?;
+                let render_result = match self.renderer.as_mut() {
+                    Some(renderer) => renderer
+                        .render(world)
+                        .map_err(|error| PluginError::new(format!("{error:#}"))),
+                    None => Err(PluginError::new("render plugin is not started")),
+                };
+                match render_result {
+                    Ok(status) => Ok(PluginOutput::Render(status)),
+                    // Device loss or a fatal render error: drop the whole
+                    // renderer and rebuild the device plus every GPU resource
+                    // once from the live world. A second failure leaves the
+                    // GPU state undefined: the report is logged and written,
+                    // and the error ends the session.
+                    Err(error) => {
+                        self.renderer = None;
+                        let Some(window) = self.window.clone() else {
+                            return Err(error);
+                        };
+                        match GpuRenderer::new(
+                            window,
+                            world,
+                            self.collect_gpu_timestamps,
+                            self.load_fbx_assets,
+                            self.hot_reload,
+                            self.crash_report_dir.clone(),
+                            Arc::clone(&self.content),
+                        ) {
+                            Ok(mut rebuilt) => {
+                                let status = rebuilt
+                                    .render(world)
+                                    .map_err(|error| PluginError::new(format!("{error:#}")))?;
+                                self.renderer = Some(rebuilt);
+                                Ok(PluginOutput::Render(status))
+                            }
+                            Err(rebuild_error) => {
+                                let report = format!(
+                                    "device rebuild failed after a fatal render error\noriginal error: {error}\nrebuild error: {rebuild_error:#}\n"
+                                );
+                                crate::report_fatal_gpu_condition(
+                                    self.crash_report_dir.as_deref(),
+                                    &report,
+                                );
+                                Err(PluginError::with_code("gpu_device_lost", report))
+                            }
+                        }
+                    }
+                }
             }
             SystemStage::Shutdown => {
                 self.renderer = None;
@@ -242,9 +326,21 @@ impl Plugin for RenderPlugin {
 mod tests {
     use super::*;
 
+    /// A source over the crate directory; these tests never load an asset.
+    fn test_content() -> moni_core::content::SharedContent {
+        std::sync::Arc::new(
+            moni_core::content::DirectoryContentSource::new(
+                std::env::current_dir().expect("cwd"),
+                true,
+            )
+            .expect("open the crate directory"),
+        )
+    }
+
+    #[cfg(feature = "editor-ui")]
     #[test]
     fn set_egui_frame_is_rejected_without_a_started_renderer() {
-        let mut plugin = RenderPlugin::new(false, false, false);
+        let mut plugin = RenderPlugin::new(false, false, false, test_content());
         let mut alien = 0_u64;
         assert!(!plugin.set_egui_frame(&mut alien), "non-egui payload");
         let mut frame = (
@@ -258,9 +354,17 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "editor-ui"))]
+    #[test]
+    fn set_egui_frame_reports_no_ui_support_without_the_feature() {
+        let mut plugin = RenderPlugin::new(false, false, false, test_content());
+        let mut frame = 0_u64;
+        assert!(!plugin.set_egui_frame(&mut frame));
+    }
+
     #[test]
     fn set_grid_visible_needs_a_started_renderer() {
-        let mut plugin = RenderPlugin::new(false, false, false);
+        let mut plugin = RenderPlugin::new(false, false, false, test_content());
         assert!(
             !plugin.set_grid_visible(true),
             "a renderer that is not started has no grid to toggle"

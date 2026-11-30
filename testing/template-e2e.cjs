@@ -1,19 +1,21 @@
 // End-to-end acceptance test for the minimal-game project template.
 // Covers the agreed contract: `moni new` creates an independent repository,
-// `moni doctor` and `moni profile dump` work inside it, `moni run` installs
-// dependencies, builds the TypeScript entry, runs the project in a window for
-// a few frames, and the scene can be saved back out as a v2 .mnsc — all without
-// the generated game repository referencing engine source paths.
+// `moni doctor` and `moni profile dump` work inside it, `moni run` compiles
+// the TypeScript entry with the embedded compiler and runs the project in a
+// window for a few frames, `moni build` exports a portable game the player
+// checks from outside the project, and the scene can be saved back out as a
+// v2 .mnsc — all without the generated game repository referencing engine
+// source paths.
 //
 // Usage: node testing/template-e2e.cjs [--keep]
-//   MONI_ENGINE  path to the engine binary (default target/debug/moni-engine*)
+//   MONI_BIN  path to the engine binary (default target/debug/moni*)
 //   MONI_E2E_SKIP_RUN=1  skip the windowed `moni run` step (e.g. on headless CI)
 const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-const executable = path.resolve(process.env.MONI_ENGINE
-  || path.join("target", "debug", `moni-engine${process.platform === "win32" ? ".exe" : ""}`));
+const executable = path.resolve(process.env.MONI_BIN
+  || path.join("target", "debug", `moni${process.platform === "win32" ? ".exe" : ""}`));
 if (!fs.existsSync(executable)) {
   throw new Error(`engine binary not found at ${executable}; run cargo build first`);
 }
@@ -26,7 +28,10 @@ fs.mkdirSync(projectsRoot, { recursive: true });
 const project = path.join(projectsRoot, `template-${Date.now()}`);
 
 function run(args, options = {}, expectedStatus = 0) {
-  const result = spawnSync(executable, args, {
+  // Paths are built relative to this process; resolve before handing them to
+  // a child whose working directory differs.
+  const binary = path.resolve(options.executable || executable);
+  const result = spawnSync(binary, args, {
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
     timeout: options.timeout || 120000,
@@ -70,7 +75,7 @@ function verify(name, fn) {
 
 function collectFiles(root, out) {
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-    if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "build") continue;
+    if ([".git", "node_modules", "build", "dist", "target"].includes(entry.name)) continue;
     const full = path.join(root, entry.name);
     if (entry.isDirectory()) collectFiles(full, out);
     else out.push(full);
@@ -132,20 +137,51 @@ try {
   });
 
   if (!skipRun) {
-    verify("run-installs-builds-and-runs-frames", () => {
+    verify("run-compiles-and-runs-frames", () => {
       const output = run(["run", "--frames", "3"], { cwd: project, timeout: 600000 });
       const result = jsonOutput(output);
       if (result.frames !== 3) throw new Error(`expected 3 frames, got ${result.frames}`);
+      // The engine compiles the project's TypeScript itself; no Node.js or
+      // npm installation is involved.
       if (!fs.existsSync(path.join(project, "build", "main.js"))) {
-        throw new Error("tsc build output build/main.js missing");
+        throw new Error("embedded compiler output build/main.js missing");
       }
-      if (!fs.existsSync(path.join(project, "node_modules", "typescript"))) {
-        throw new Error("npm ci did not install typescript");
+      if (fs.existsSync(path.join(project, "node_modules"))) {
+        throw new Error("run must not install npm packages");
       }
     });
   } else {
-    console.log("skip - run-installs-builds-and-runs-frames (MONI_E2E_SKIP_RUN=1)");
+    console.log("skip - run-compiles-and-runs-frames (MONI_E2E_SKIP_RUN=1)");
   }
+
+  verify("compile-writes-project-scripts", () => {
+    const output = jsonOutput(run(["compile"], { cwd: project }));
+    if (output.compiled < 1) throw new Error(`compile reported ${output.compiled} scripts`);
+    if (!fs.existsSync(path.join(project, "build", "main.js"))) {
+      throw new Error("embedded compiler output build/main.js missing");
+    }
+    if (fs.existsSync(path.join(project, "node_modules"))) {
+      throw new Error("compile must not install npm packages");
+    }
+  });
+
+  verify("build-exports-a-portable-game", () => {
+    const output = jsonOutput(run(["build", "--configuration", "release"], { cwd: project, timeout: 600000 }));
+    if (output.ok !== true) throw new Error(`build failed: ${JSON.stringify(output)}`);
+    const dist = path.join(project, "dist");
+    const exports = fs.readdirSync(dist).filter((name) => !name.includes(".msix") && !name.startsWith("build-report"));
+    if (exports.length !== 1) throw new Error(`expected one export directory, found ${exports}`);
+    const exportDir = path.join(dist, exports[0]);
+    for (const file of ["build.json", "content.zip"]) {
+      if (!fs.existsSync(path.join(exportDir, file))) throw new Error(`${file} missing from the export`);
+    }
+    const manifest = JSON.parse(fs.readFileSync(path.join(exportDir, "build.json"), "utf8"));
+    if (manifest.content.entries.length === 0) throw new Error("the export content index is empty");
+    const player = fs.readdirSync(exportDir).find((name) => name.endsWith(".exe"));
+    if (!player) throw new Error("the export has no executable");
+    const checked = jsonOutput(run(["--check-content"], { executable: path.join(exportDir, player), cwd: project }));
+    if (checked.ok !== true) throw new Error(`player check failed: ${JSON.stringify(checked)}`);
+  });
 
   verify("scene-saves-as-v2-mnsc", () => {
     const outputPath = path.join(project, "target", "e2e-saved.mnsc");

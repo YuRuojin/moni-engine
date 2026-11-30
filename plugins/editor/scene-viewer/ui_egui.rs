@@ -29,15 +29,25 @@ use super::document::EditorDocument;
 use super::project::{self, EditorProject, RecentProject};
 use super::scripts::{self, ScriptBuild};
 use super::viewport::{
-    GIZMO_MODEL_AXIS_LENGTH, GIZMO_SPRITE_AXIS_LENGTH, GizmoTarget, ORBIT_RADIANS_PER_POINT,
-    ViewportSpace, closest_gizmo_axis, effective_snap_step, entity_gizmo_origin,
-    gizmo_axis_segment, orbit_camera, pan_camera, pick_entity, pointer_axis_world_offset,
-    quantize_offset, sprite_axis_segment,
+    GIZMO_MODEL_AXIS_LENGTH, GIZMO_SPRITE_AXIS_LENGTH, GizmoSegments, GizmoTarget,
+    ORBIT_RADIANS_PER_POINT, ViewportSpace, closest_gizmo_axis, effective_snap_step,
+    entity_gizmo_origin, gizmo_axis_segment, orbit_camera, pan_camera, pick_entity,
+    pointer_axis_world_offset, quantize_offset, sprite_axis_segment,
 };
 
 /// The core-registry owner marker; components owned by core are engine
 /// reserved and never offered as attachable dynamic components.
 const CORE_OWNER: &str = "moni.core";
+
+/// Per-frame viewport geometry shared by the interaction passes: the world
+/// camera cloned for this frame, the egui window size, the sprite-space
+/// mapping, and the available viewport rect.
+struct ViewportFrame<'a> {
+    camera: &'a Camera3d,
+    screen_size: (f32, f32),
+    space: ViewportSpace,
+    viewport_rect: egui::Rect,
+}
 
 /// Move-gizmo axis colors: X red, Y green, Z blue.
 const GIZMO_COLORS: [egui::Color32; 3] = [
@@ -449,28 +459,29 @@ impl Panels {
     /// Opens a project from the UI (input field, New flow, or recents).
     /// Playing documents refuse first (play state is transient); dirty
     /// documents route through the unsaved-changes modal first.
-    fn request_project_open(&mut self, document: &mut EditorDocument, root: &PathBuf) {
+    fn request_project_open(&mut self, document: &mut EditorDocument, root: &Path) {
         if document.is_playing() {
             self.error = Some("stop play mode before opening a project".to_string());
             return;
         }
         if document.is_dirty() {
             self.pending
-                .get_or_insert(PendingAction::OpenProject(root.clone()));
+                .get_or_insert(PendingAction::OpenProject(root.to_path_buf()));
             return;
         }
         self.perform_project_open(document, root);
     }
 
-    /// The verified open flow: load and validate the project, move the
-    /// process working directory to the project root (process-wide: every
-    /// workspace-relative path — documents, assets, scripts, saves —
-    /// resolves against the root from here on), then rebuild the document
-    /// through the guarded `open_scene` path with the project's main scene.
-    /// On success the project bar, recent list, and one auto-build request
-    /// are updated. A failed scene open after the chdir surfaces the error
-    /// and keeps the document on its previous scene.
-    fn perform_project_open(&mut self, document: &mut EditorDocument, root: &PathBuf) {
+    /// The verified open flow: load and validate the project, install its
+    /// root as the session's content and user data source (every
+    /// source-relative path — documents, assets, scripts, saves — resolves
+    /// against it from here on; the process working directory is never
+    /// changed), then rebuild the document through the guarded `open_scene`
+    /// path with the project's main scene. On success the project bar,
+    /// recent list, and one auto-build request are updated. A failed scene
+    /// open puts the previous sources back, so the document stays on its
+    /// previous scene.
+    fn perform_project_open(&mut self, document: &mut EditorDocument, root: &Path) {
         let project = match project::EditorProject::load_at(root) {
             Ok(project) => project,
             Err(error) => {
@@ -478,13 +489,21 @@ impl Panels {
                 return;
             }
         };
-        if let Err(error) = std::env::set_current_dir(&project.root) {
-            self.error = Some(format!(
-                "could not enter the project root {}: {error}",
-                project.root.display()
-            ));
-            return;
-        }
+        let source: moni_core::content::SharedContent = std::sync::Arc::new(
+            match moni_core::content::DirectoryContentSource::new(&project.root, true) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.error = Some(format!(
+                        "could not open the project root {}: {error}",
+                        project.root.display()
+                    ));
+                    return;
+                }
+            },
+        );
+        let previous = document
+            .session_mut()
+            .replace_content_sources(source.clone(), source);
         match document.open_scene(&project.main_scene) {
             Ok(()) => {
                 self.error = None;
@@ -492,26 +511,33 @@ impl Panels {
                 self.project.open_path.clear();
                 self.record_recent(&project);
                 self.scripts.auto_requested = true;
+                self.asset_browser.listing = None;
             }
             Err(error) => {
+                let (content, user_data) = previous;
+                document
+                    .session_mut()
+                    .replace_content_sources(content, user_data);
                 self.error = Some(format!("open project scene failed: {error:#}"));
             }
         }
     }
 
     /// Creates a project through the isolated `moni new` child process and
-    /// opens it. The path is absolutized against the current directory
-    /// before the child runs, so the created location is unambiguous
+    /// opens it. The typed path is absolutized against the current project
+    /// root before the child runs, so the created location is unambiguous
     /// regardless of the child's working directory.
     fn perform_new_project(&mut self, document: &mut EditorDocument, raw: &str) {
         if raw.is_empty() {
             self.error = Some("enter a directory path for the new project".to_string());
             return;
         }
-        let root = match std::env::current_dir() {
-            Ok(cwd) => cwd.join(raw),
+        let root = match document.session().content().physical_path("") {
+            Ok(base) => base.join(raw),
             Err(error) => {
-                self.error = Some(format!("could not read the working directory: {error}"));
+                self.error = Some(format!(
+                    "could not resolve the current project root: {error}"
+                ));
                 return;
             }
         };
@@ -610,9 +636,8 @@ impl Panels {
         });
     }
 
-    /// Scripts panel: one `npm run build` per request in the project or
-    /// workspace root with non-blocking output capture, the parsed tsc
-    /// diagnostics with Locate buttons, and a bounded raw-output tail. A
+    /// Scripts panel: one embedded compile per request, with the compiler
+    /// diagnostics and Locate buttons, and a bounded raw-output tail. A
     /// failed build is never fatal; the engine also validates scene scripts
     /// at load time, so a failed build explains scenes whose scripts refuse
     /// to load.
@@ -621,13 +646,7 @@ impl Panels {
             // Consume the auto-build request raised when a project opened.
             if self.scripts.auto_requested {
                 self.scripts.auto_requested = false;
-                match std::env::current_dir() {
-                    Ok(root) => self.scripts.request(&root),
-                    Err(error) => {
-                        self.scripts.status =
-                            Some(format!("could not read the working directory: {error}"))
-                    }
-                }
+                self.start_script_build(document);
             }
             ui.horizontal(|ui| {
                 ui.heading("Scripts");
@@ -635,13 +654,7 @@ impl Panels {
                     .add_enabled(!self.scripts.is_running(), egui::Button::new("Build"))
                     .clicked()
                 {
-                    match std::env::current_dir() {
-                        Ok(root) => self.scripts.request(&root),
-                        Err(error) => {
-                            self.error =
-                                Some(format!("could not read the working directory: {error}"))
-                        }
-                    }
+                    self.start_script_build(document);
                 }
                 if self.scripts.is_running() {
                     ui.colored_label(egui::Color32::YELLOW, "building...");
@@ -854,31 +867,21 @@ impl Panels {
         };
         let camera = document.session().world().camera.clone();
         let playing = document.is_playing();
+        let frame = ViewportFrame {
+            camera: &camera,
+            screen_size,
+            space,
+            viewport_rect,
+        };
 
         if self.viewport.drag.is_some() {
             // An active gizmo drag owns the pointer until release.
             self.update_gizmo_drag(ui.ctx(), document, &camera, screen_size, space);
         } else {
             self.update_camera_drag(ui.ctx(), document, &camera, screen_size, viewport_rect);
-            self.update_click_selection(
-                ui.ctx(),
-                document,
-                &camera,
-                screen_size,
-                space,
-                viewport_rect,
-                playing,
-            );
+            self.update_click_selection(ui.ctx(), document, &frame, playing);
         }
-        self.draw_gizmo(
-            ui,
-            document,
-            &camera,
-            screen_size,
-            space,
-            viewport_rect,
-            playing,
-        );
+        self.draw_gizmo(ui, document, &frame, playing);
     }
 
     /// Continues the active move-gizmo drag: the pointer delta is converted
@@ -967,10 +970,10 @@ impl Panels {
                 Ok(()) => self.error = None,
                 Err(error) => self.error = Some(format!("move commit failed: {error:#}")),
             }
-        } else if drag.applied.is_some() {
-            if let Err(error) = document.preview_apply(drag.start.command(entity)) {
-                self.error = Some(format!("move restore failed: {error:#}"));
-            }
+        } else if drag.applied.is_some()
+            && let Err(error) = document.preview_apply(drag.start.command(entity))
+        {
+            self.error = Some(format!("move restore failed: {error:#}"));
         }
     }
 
@@ -1049,12 +1052,13 @@ impl Panels {
         &mut self,
         ctx: &egui::Context,
         document: &mut EditorDocument,
-        camera: &Camera3d,
-        screen_size: (f32, f32),
-        space: ViewportSpace,
-        viewport_rect: egui::Rect,
+        frame: &ViewportFrame,
         playing: bool,
     ) {
+        let camera = frame.camera;
+        let screen_size = frame.screen_size;
+        let space = frame.space;
+        let viewport_rect = frame.viewport_rect;
         let pressed = ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
         if !pressed {
             return;
@@ -1136,12 +1140,13 @@ impl Panels {
         &mut self,
         ui: &mut egui::Ui,
         document: &mut EditorDocument,
-        camera: &Camera3d,
-        screen_size: (f32, f32),
-        space: ViewportSpace,
-        viewport_rect: egui::Rect,
+        frame: &ViewportFrame,
         playing: bool,
     ) {
+        let camera = frame.camera;
+        let screen_size = frame.screen_size;
+        let space = frame.space;
+        let viewport_rect = frame.viewport_rect;
         if playing || document.selection().len() != 1 {
             return;
         }
@@ -1311,7 +1316,7 @@ impl Panels {
                 let buffer = self
                     .inspector_name
                     .as_mut()
-                    .and_then(|(_, buffer)| Some(buffer))
+                    .map(|(_, buffer)| buffer)
                     .expect("inspector name buffer was just set");
                 let response = ui.add(egui::TextEdit::singleline(buffer).desired_width(120.0));
                 if response.lost_focus() && *buffer != name && !buffer.trim().is_empty() {
@@ -1563,7 +1568,8 @@ impl Panels {
                 ui.heading("Assets");
                 if ui.small_button("Refresh").clicked() {
                     self.asset_browser.cached_revision = Some(document.session().revision());
-                    self.asset_browser.listing = Some(walk_workspace_assets());
+                    self.asset_browser.listing =
+                        Some(list_content_assets(document.session().content().as_ref()));
                 }
                 let truncated = self
                     .asset_browser
@@ -1575,6 +1581,14 @@ impl Panels {
                         egui::Color32::YELLOW,
                         format!("listing truncated at {ASSET_WALK_MAX_ENTRIES} entries"),
                     );
+                }
+                if let Some(error) = self
+                    .asset_browser
+                    .listing
+                    .as_ref()
+                    .and_then(|listing| listing.error.clone())
+                {
+                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), error);
                 }
             });
             self.refresh_assets(document);
@@ -1650,7 +1664,8 @@ impl Panels {
             return;
         }
         self.asset_browser.cached_revision = Some(revision);
-        self.asset_browser.listing = Some(walk_workspace_assets());
+        self.asset_browser.listing =
+            Some(list_content_assets(document.session().content().as_ref()));
     }
 
     /// Spawns an entity carrying the model asset as an FBX component. Both
@@ -1680,36 +1695,29 @@ impl Panels {
         }
     }
 
-    /// Reads a script asset and attaches it to the first selected entity.
-    /// The size is capped before reading so a huge file never reaches
-    /// memory; the engine's own `script_too_large` guard stays the
-    /// authoritative check.
+    /// Reads a script asset through the session's content source and
+    /// attaches it to the first selected entity. The size is capped before
+    /// the text is decoded so a huge file never reaches a script host; the
+    /// engine's own `script_too_large` guard stays the authoritative check.
     fn attach_script_asset(&mut self, document: &mut EditorDocument, path: &str) {
         let Some(selected) = document.selection().iter().next().copied() else {
             self.error = Some("select an entity in the hierarchy first".to_string());
             return;
         };
-        let resolved = match moni_core::workspace_path(path) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                self.error = Some(format!("invalid script path {path}: {error}"));
-                return;
-            }
-        };
-        match std::fs::metadata(&resolved) {
-            Ok(metadata) if metadata.len() > MAX_SCRIPT_BYTES as u64 => {
-                self.error = Some(format!(
-                    "script_too_large: {path} exceeds {MAX_SCRIPT_BYTES} bytes"
-                ));
-                return;
-            }
+        let bytes = match document.session().content().read(path) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 self.error = Some(format!("could not read script {path}: {error}"));
                 return;
             }
-            Ok(_) => {}
+        };
+        if bytes.len() > MAX_SCRIPT_BYTES {
+            self.error = Some(format!(
+                "script_too_large: {path} exceeds {MAX_SCRIPT_BYTES} bytes"
+            ));
+            return;
         }
-        let source = match std::fs::read_to_string(&resolved) {
+        let source = match String::from_utf8(bytes) {
             Ok(source) => source,
             Err(error) => {
                 self.error = Some(format!("could not read script {path}: {error}"));
@@ -1719,6 +1727,31 @@ impl Panels {
         match document.attach_script(document.session().revision(), selected, source) {
             Ok(()) => self.error = None,
             Err(error) => self.error = Some(format!("attach script failed: {error:#}")),
+        }
+    }
+
+    /// Starts one script build through the session's compiler service. The
+    /// compiler is provided by `core.scripting`; a profile without it reports
+    /// the missing service instead of silently compiling nothing.
+    fn start_script_build(&mut self, document: &mut EditorDocument) {
+        let compiler = document
+            .session_mut()
+            .host_mut()
+            .service_mut::<std::sync::Arc<dyn moni_core::scripting::TypeScriptCompiler>>(
+                moni_core::scripting::SCRIPT_COMPILER_SERVICE,
+            )
+            .cloned();
+        match compiler {
+            Some(compiler) => {
+                let content = std::sync::Arc::clone(document.session().content());
+                self.scripts.request(content, compiler);
+            }
+            None => {
+                self.scripts.status = Some(
+                    "no script compiler: the active profile does not include core.scripting"
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -1740,7 +1773,7 @@ fn gizmo_screen_segments(
     camera: &Camera3d,
     screen_size: (f32, f32),
     space: ViewportSpace,
-) -> Vec<(usize, ((f32, f32), (f32, f32)))> {
+) -> GizmoSegments {
     match target {
         GizmoTarget::Model => target
             .axes()
@@ -2022,79 +2055,69 @@ struct AssetBrowser {
     listing: Option<AssetListing>,
 }
 
-/// Walks the workspace root (the current directory) for scene, model, and
-/// script files up to [`ASSET_WALK_MAX_DEPTH`] levels deep, skipping build
-/// and VCS directories. Flat and bounded: directories beyond the depth cap,
+/// Lists the scene, model, and script files of the session's content source
+/// up to [`ASSET_WALK_MAX_DEPTH`] levels deep, skipping build and VCS
+/// directories. Flat and bounded: directories beyond the depth cap,
 /// unreadable directories, and entries past the cap are skipped.
-fn walk_workspace_assets() -> AssetListing {
+fn list_content_assets(source: &dyn moni_core::content::ContentSource) -> AssetListing {
     let mut listing = AssetListing::default();
-    let root = match std::env::current_dir() {
-        Ok(root) => root,
-        Err(error) => {
-            listing.error = Some(format!("could not read the workspace root: {error}"));
-            return listing;
-        }
-    };
-    walk_assets(&root, &root, 0, &mut listing);
+    if let Err(error) = source.items("") {
+        listing.error = Some(format!("could not read the content root: {error}"));
+        return listing;
+    }
+    walk_assets(source, "", 0, &mut listing);
     listing
 }
 
-fn walk_assets(root: &Path, directory: &Path, depth: usize, listing: &mut AssetListing) {
+fn walk_assets(
+    source: &dyn moni_core::content::ContentSource,
+    directory: &str,
+    depth: usize,
+    listing: &mut AssetListing,
+) {
     if listing.truncated {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(items) = source.items(directory) else {
         return;
     };
-    for entry in entries.flatten() {
+    for item in items {
         if listing.truncated {
             return;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let relative = if directory.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{directory}/{}", item.name)
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if file_type.is_dir() {
-            if depth >= ASSET_WALK_MAX_DEPTH || ASSET_SKIPPED_DIRECTORIES.contains(&name.as_str()) {
+        if item.is_dir {
+            if depth >= ASSET_WALK_MAX_DEPTH
+                || ASSET_SKIPPED_DIRECTORIES.contains(&item.name.as_str())
+            {
                 continue;
             }
             // `examples/dist` holds built demo bundles; skipping every
             // directory named `dist` would over-exclude, so the path is
             // matched exactly.
-            let relative = relative_workspace_path(root, &path);
             if relative == "examples/dist" || relative.starts_with("examples/dist/") {
                 continue;
             }
-            walk_assets(root, &path, depth + 1, listing);
-        } else if file_type.is_file() {
-            let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            walk_assets(source, &relative, depth + 1, listing);
+        } else {
+            let Some(extension) = std::path::Path::new(&item.name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+            else {
                 continue;
             };
-            let lowered = extension.to_ascii_lowercase();
-            let listed = ASSET_SCENE_EXTENSIONS.contains(&lowered.as_str())
-                || ASSET_MODEL_EXTENSIONS.contains(&lowered.as_str())
-                || ASSET_SCRIPT_EXTENSIONS.contains(&lowered.as_str());
-            if !listed {
-                continue;
-            }
             listing.push(
-                &lowered,
+                &extension,
                 AssetEntry {
-                    name,
-                    path: relative_workspace_path(root, &path),
+                    name: item.name,
+                    path: relative,
                 },
             );
         }
     }
-}
-
-/// The path relative to the workspace root with `/` separators, so entry
-/// paths match the workspace-relative contract of scene loading and model
-/// sources on every platform.
-fn relative_workspace_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
 }

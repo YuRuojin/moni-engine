@@ -43,6 +43,9 @@ const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wall-clock budget for the windowed client child process.
 const RUN_CLIENT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Wall-clock budget for one `project_build` child process (a full export,
+/// including MSIX packaging when the project asks for it).
+const PROJECT_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// Default frames for `screenshot` when the caller passes none: the editor
 /// captures the golden PNG on its first rendered frame.
 const SCREENSHOT_DEFAULT_FRAMES: u64 = 2;
@@ -63,7 +66,7 @@ struct EngineJob {
 /// fields are guarded so the handler stays `Sync` as rmcp requires.
 struct ServerState {
     /// The workspace-relative scene the session was built with or last
-    /// loaded successfully; the default for `scene_save` and `screenshot`.
+    /// loaded successfully; the default for `screenshot` and `run_client`.
     scene_path: std::sync::Mutex<Option<String>>,
 }
 
@@ -208,12 +211,37 @@ impl MoniMcpServer {
     }
 
     fn dispatch_tool_call_inner(&self, name: &str, arguments: &JsonObject) -> Result<Value, Value> {
+        // The tool's declared JSON Schema is the single argument contract:
+        // mismatched arguments fail with invalid_arguments before anything
+        // runs on the engine thread. Unlisted names skip validation and
+        // fail in the dispatch fallthrough below.
+        if let Some(tool) = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+        {
+            let schema = serde_json::to_value(&*tool.input_schema)
+                .expect("tool input schemas are JSON objects");
+            moni_core::protocol::validate_args_schema(&schema, &Value::Object(arguments.clone()))
+                .map_err(|error| {
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                    "events": [],
+                    "revision": 0,
+                    "eventSeq": 0,
+                })
+            })?;
+        }
         match name {
             "capabilities" => Ok(self
-                .session_tool(|session| session_tools::capabilities(session))
+                .session_tool(session_tools::capabilities)
                 .map_err(mcp_error_payload)?),
             "scene_info" => Ok(self
-                .session_tool(|session| session_tools::scene_info(session))
+                .session_tool(session_tools::scene_info)
                 .map_err(mcp_error_payload)?),
             "scene_load" => {
                 let path = optional_string(arguments, "path")?.ok_or_else(|| {
@@ -229,14 +257,9 @@ impl MoniMcpServer {
                 Ok(outcome)
             }
             "scene_save" => {
-                let path = match optional_string(arguments, "path")? {
-                    Some(path) => path,
-                    None => self.state.scene_default().ok_or_else(|| {
-                        invalid_arguments_error(
-                            "scene_save needs a 'path' argument (no session scene is known)",
-                        )
-                    })?,
-                };
+                let path = optional_string(arguments, "path")?.ok_or_else(|| {
+                    invalid_arguments_error("scene_save requires a 'path' argument")
+                })?;
                 Ok(self
                     .session_tool(move |session| session_tools::scene_save(session, &path))
                     .map_err(mcp_error_payload)?)
@@ -371,8 +394,13 @@ impl MoniMcpServer {
                     })
                     .map_err(mcp_error_payload)?)
             }
-            "screenshot" => screenshot_tool(self.state.scene_default(), arguments),
-            "run_client" => run_client_tool(self.state.scene_default(), arguments),
+            "screenshot" => {
+                screenshot_tool(self.state.scene_default(), arguments, SCREENSHOT_TIMEOUT)
+            }
+            "run_client" => {
+                run_client_tool(self.state.scene_default(), arguments, RUN_CLIENT_TIMEOUT)
+            }
+            "project_build" => project_build_tool(arguments, PROJECT_BUILD_TIMEOUT),
             "diagnostics" => Ok(self
                 .session_tool(session_tools::diagnostics)
                 .map_err(mcp_error_payload)?),
@@ -390,10 +418,19 @@ impl MoniMcpServer {
 /// stdin; normal termination is a clean EOF quit.
 pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     let (scene, use_project) = parse_mcp_args(args)?;
-    let scene = match scene {
-        Some(path) => Some(path),
-        None if use_project => Some(project_scene_path()?),
-        None => None,
+    let workspace = bootstrap::Workspace::current()?;
+    // `--project` adopts the game project in the working directory: its
+    // profile (plugins and patches included) drives the session and the
+    // lockfile must match, exactly like `moni run` and the editor.
+    let (session_profile, scene) = if use_project {
+        let (profile, project_scene) = project_mcp_inputs()?;
+        let scene = match scene {
+            Some(explicit) => Some(explicit),
+            None => project_scene,
+        };
+        (profile, scene)
+    } else {
+        (moni_core::profile::Profile::named("serve")?, scene)
     };
     let state = Arc::new(ServerState {
         scene_path: std::sync::Mutex::new(scene.clone()),
@@ -409,7 +446,11 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
         .spawn({
             let initial_scene = scene.clone();
             move || {
-                let mut session = match bootstrap::mcp_session(initial_scene.as_deref()) {
+                let mut session = match bootstrap::mcp_session(
+                    &session_profile,
+                    initial_scene.as_deref(),
+                    &workspace,
+                ) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = ready_tx.send(Err(format!("{error:#}")));
@@ -458,7 +499,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     // The engine thread exits when the service drops the handler (closing the
     // job channel) or with process exit; rmcp may still hold handler clones in
     // finishing tasks, so joining here is not reliable and not required.
-    eprintln!("mcp: server quit ({reason:?})");
+    tracing::info!(reason = ?reason, "mcp server quit");
     Ok(())
 }
 
@@ -487,15 +528,36 @@ fn parse_mcp_args(args: Vec<String>) -> anyhow::Result<(Option<String>, bool)> {
     Ok((scene, project))
 }
 
-/// Resolves the current `.mngp` project's scene as a workspace-relative path
-/// for `moni mcp --project`.
-fn project_scene_path() -> anyhow::Result<String> {
+/// Resolves the session inputs for `moni mcp --project`: the game project in
+/// the working directory drives the session profile (its plugins and patches
+/// included) and its lockfile must match, exactly like `moni run` and the
+/// editor. The project's default scene is the workspace-relative initial
+/// scene unless one was passed explicitly.
+fn project_mcp_inputs() -> anyhow::Result<(moni_core::profile::Profile, Option<String>)> {
     let root = std::env::current_dir().context("could not resolve the current directory")?;
-    let project = moni_core::project::GameProject::load(&root)?;
-    let scene = project.scene_path(&root)?;
+    project_mcp_inputs_in(&root)
+}
+
+fn project_mcp_inputs_in(
+    root: &std::path::Path,
+) -> anyhow::Result<(moni_core::profile::Profile, Option<String>)> {
+    let project = moni_core::project::GameProject::load(root)?;
+    project.check_lockfile(root, &bootstrap::plugin_registry())?;
+    Ok((
+        project.profile()?,
+        Some(project_scene_path(root, &project)?),
+    ))
+}
+
+/// Resolves the project's default scene as a workspace-relative path.
+fn project_scene_path(
+    root: &std::path::Path,
+    project: &moni_core::project::GameProject,
+) -> anyhow::Result<String> {
+    let scene = project.scene_path(root)?;
     let relative = if scene.is_absolute() {
         scene
-            .strip_prefix(&root)
+            .strip_prefix(root)
             .with_context(|| {
                 format!(
                     "project scene {} is outside the project root",
@@ -594,7 +656,17 @@ mod session_tools {
     /// Protocol `save`: writes the current world as a JSON snapshot (the
     /// world-snapshot format, not the `.mnsc` scene format).
     pub fn scene_save(session: &mut RuntimeSession, path: &str) -> Value {
-        handle_line_json(session, "save", json!({ "path": path }), None)
+        match session.save_scene(path) {
+            Ok(result) => json!({
+                "id": next_request_id(),
+                "ok": true,
+                "result": result,
+                "events": [],
+                "revision": session.revision(),
+                "eventSeq": session.event_seq(),
+            }),
+            Err(error) => engine_error_value(error, session),
+        }
     }
 
     pub fn entity_spawn(
@@ -733,6 +805,15 @@ fn child_process_error(code: &str, message: String, details: Value) -> Value {
     })
 }
 
+/// Envelope for a tool dispatch that panicked on the blocking thread; the
+/// session itself is intact, so the server keeps serving other requests.
+fn dispatch_panicked_payload(message: String) -> Value {
+    json!({
+        "ok": false,
+        "error": { "code": "dispatch_failed", "message": message },
+    })
+}
+
 /// Validates a workspace-relative path without creating anything.
 fn checked_workspace_path(raw: &str, label: &str) -> Result<(), Value> {
     moni_core::workspace_path(raw).map(|_| ()).map_err(|error| {
@@ -746,7 +827,11 @@ fn checked_workspace_path(raw: &str, label: &str) -> Result<(), Value> {
 /// importer, using its byte-stable golden capture to write a real PNG. This
 /// opens a window on machines with a GPU and fails headless. The session is
 /// untouched; the error/success envelope keeps the protocol shape.
-fn screenshot_tool(scene_default: Option<String>, arguments: &JsonObject) -> Result<Value, Value> {
+fn screenshot_tool(
+    scene_default: Option<String>,
+    arguments: &JsonObject,
+    timeout: Duration,
+) -> Result<Value, Value> {
     let output = arguments
         .get("output")
         .and_then(Value::as_str)
@@ -800,7 +885,17 @@ fn screenshot_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
             json!({ "scene": scene, "output": output }),
         )
     })?;
-    let deadline = Instant::now() + SCREENSHOT_TIMEOUT;
+    // The stderr pipe is drained on its own thread: a child filling the pipe
+    // buffer must never block, or the polling loop below would deadlock
+    // until the kill.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -815,14 +910,8 @@ fn screenshot_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
             }
         }
     };
-    let stderr = child
-        .stderr
-        .take()
-        .map(|mut pipe| {
-            let mut buffer = String::new();
-            let _ = pipe.read_to_string(&mut buffer);
-            buffer
-        })
+    let stderr = stderr_reader
+        .map(|handle| handle.join().unwrap_or_default())
         .unwrap_or_default();
     match status {
         Some(status) if status.success() => {
@@ -867,9 +956,126 @@ fn screenshot_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
                 "screenshot_timeout",
                 format!(
                     "the editor child process timed out after {}s and was killed",
-                    SCREENSHOT_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 ),
                 json!({ "scene": scene, "output": output, "frames": frames }),
+            ))
+        }
+    }
+}
+
+/// `project_build`: runs the engine's build pipeline as a child process in
+/// the server's working directory and returns its report. Building in a child
+/// keeps the MCP stdio stream clean and the engine session untouched.
+fn project_build_tool(arguments: &JsonObject, timeout: Duration) -> Result<Value, Value> {
+    let configuration = optional_string(arguments, "configuration")?;
+    let output = optional_string(arguments, "output")?;
+    let dry_run = arguments
+        .get("dry_run")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| invalid_arguments_error("argument 'dry_run' must be a boolean"))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    if !std::path::Path::new("game.mngp").is_file() {
+        return Err(child_process_error(
+            "project_build_failed",
+            "the server's working directory has no game.mngp; start `moni mcp` inside a game project".to_string(),
+            json!({}),
+        ));
+    }
+    let executable = std::env::current_exe().map_err(|error| {
+        child_process_error(
+            "project_build_failed",
+            format!("could not resolve the engine executable: {error}"),
+            json!({}),
+        )
+    })?;
+    let mut command = ProcessCommand::new(executable);
+    command.arg("build").arg("--json");
+    if let Some(configuration) = &configuration {
+        command.args(["--configuration", configuration]);
+    }
+    if let Some(output) = &output {
+        command.args(["--output", output]);
+    }
+    if dry_run {
+        command.arg("--dry-run");
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        child_process_error(
+            "project_build_failed",
+            format!("could not start the build child process: {error}"),
+            json!({}),
+        )
+    })?;
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => break None,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                return Err(child_process_error(
+                    "project_build_failed",
+                    format!("could not poll the build child process: {error}"),
+                    json!({}),
+                ));
+            }
+        }
+    };
+    let stdout = stdout_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    match status {
+        Some(status) if status.success() => {
+            let report: Value = serde_json::from_str(stdout.trim()).map_err(|error| {
+                child_process_error(
+                    "project_build_failed",
+                    format!("the build child printed an unparsable report: {error}"),
+                    json!({ "stdoutTail": stdout_tail(&stdout, 2000) }),
+                )
+            })?;
+            Ok(json!({ "ok": true, "result": report }))
+        }
+        Some(status) => Err(child_process_error(
+            "project_build_failed",
+            format!(
+                "the build failed with status {status}: {}",
+                stderr_tail(&stderr, 4000)
+            ),
+            json!({ "exitStatus": status.code(), "stdoutTail": stdout_tail(&stdout, 2000) }),
+        )),
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(child_process_error(
+                "project_build_timeout",
+                format!(
+                    "the build timed out after {}s and was killed",
+                    timeout.as_secs()
+                ),
+                json!({}),
             ))
         }
     }
@@ -878,7 +1084,11 @@ fn screenshot_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
 /// `run_client`: spawns the windowed client as a child process and returns
 /// the final JSON it prints. This opens a real window; headless machines
 /// fail. The session is untouched.
-fn run_client_tool(scene_default: Option<String>, arguments: &JsonObject) -> Result<Value, Value> {
+fn run_client_tool(
+    scene_default: Option<String>,
+    arguments: &JsonObject,
+    timeout: Duration,
+) -> Result<Value, Value> {
     let scene_arg = optional_string(arguments, "scene")?;
     let frames = match optional_u64(arguments, "frames")? {
         Some(0) => {
@@ -923,7 +1133,24 @@ fn run_client_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
             json!({ "scene": scene_label, "frames": frames }),
         )
     })?;
-    let deadline = Instant::now() + RUN_CLIENT_TIMEOUT;
+    // Both pipes are drained on their own threads: a child writing more than
+    // the pipe buffer holds must never block, or the polling loop below
+    // would deadlock until the kill.
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -938,16 +1165,12 @@ fn run_client_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
             }
         }
     };
-    // The client prints its final JSON right before exiting, so reading the
-    // pipes after the status settles cannot deadlock on a full pipe.
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let stdout = stdout_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|handle| handle.join().unwrap_or_default())
+        .unwrap_or_default();
     match status {
         Some(status) if status.success() => {
             let client_json = final_client_json(&stdout).ok_or_else(|| {
@@ -988,7 +1211,7 @@ fn run_client_tool(scene_default: Option<String>, arguments: &JsonObject) -> Res
                 "run_client_timeout",
                 format!(
                     "the client child process timed out after {}s and was killed",
-                    RUN_CLIENT_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 ),
                 json!({ "scene": scene_label, "frames": frames }),
             ))
@@ -1014,12 +1237,20 @@ fn stdout_tail(stdout: &str, max_chars: usize) -> String {
         .collect()
 }
 
+fn stderr_tail(stderr: &str, max_chars: usize) -> String {
+    let text = stderr.trim();
+    if text.is_empty() {
+        return "(no stderr output)".to_string();
+    }
+    stdout_tail(text, max_chars)
+}
+
 // ---------------------------------------------------------------------------
 // Tool table
 // ---------------------------------------------------------------------------
 
 /// Every tool name in the first batch, in listing order.
-const TOOL_NAMES: [&str; 14] = [
+const TOOL_NAMES: [&str; 15] = [
     "capabilities",
     "scene_info",
     "scene_load",
@@ -1033,6 +1264,7 @@ const TOOL_NAMES: [&str; 14] = [
     "render_svg",
     "screenshot",
     "run_client",
+    "project_build",
     "diagnostics",
 ];
 
@@ -1113,14 +1345,15 @@ fn tool_definitions() -> Vec<Tool> {
         ),
         tool(
             "scene_save",
-            "Save the current world through the protocol 'save' command. WRITES A FILE inside the workspace; the payload is the world-snapshot JSON format (the same one 'moni serve' save writes), NOT the .mnsc scene format. Does not mutate the world.",
+            "Save the current world as a workspace-relative .mnsc scene file (RuntimeSession::save_scene, the same registry-aware save path the CLI and editor use). WRITES A FILE inside the workspace; the payload is the .mnsc scene format, NOT the world-snapshot JSON (the protocol 'save' command writes that, and it refuses .mnsc paths). Does not mutate the world.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "workspace-relative output path; defaults to the session scene if one is known" },
+                    "path": { "type": "string", "description": "workspace-relative .mnsc output path" },
                 },
+                "required": ["path"],
             }),
-            mutating_annotations("Save scene snapshot", false, true),
+            mutating_annotations("Save scene", false, true),
         ),
         tool(
             "entity_spawn",
@@ -1241,6 +1474,20 @@ fn tool_definitions() -> Vec<Tool> {
             mutating_annotations("Run windowed client", false, false),
         ),
         tool(
+            "project_build",
+            "Export the game project in the server's working directory: runs the engine's build pipeline as a child process ('moni build --json') and returns its build report (steps, content digest, output files). WRITES the export directory (default dist/) and, when build.installer is msix, an MSIX package next to it. Long-running (up to the tool timeout); the engine session is untouched.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "configuration": { "type": "string", "description": "\"release\" or \"shipping\"; defaults to the project's build.configuration" },
+                    "output": { "type": "string", "description": "project-relative export root; defaults to dist/" },
+                    "dry_run": { "type": "boolean", "description": "print the plan without writing anything (default false)" },
+                },
+                "additionalProperties": false,
+            }),
+            mutating_annotations("Build the project", false, false),
+        ),
+        tool(
             "diagnostics",
             "Return doctor-style session diagnostics without a project: the capabilities session block (profile, plugins, services, plugin commands), current revision and event watermark, script host count, and the last drained events. Read-only; note that draining CONSUMES buffered events — they are reported here instead of the next response.",
             json!({
@@ -1269,8 +1516,7 @@ impl ServerHandler for MoniMcpServer {
         // ServerConfig is non_exhaustive, so build through the constructor and
         // set the remaining fields afterwards.
         let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
-        config.server_info =
-            rmcp::model::Implementation::new("moni-engine", env!("CARGO_PKG_VERSION"));
+        config.server_info = rmcp::model::Implementation::new("moni", env!("CARGO_PKG_VERSION"));
         config.instructions = Some(
             "Moni Engine control-plane adapter. Every mutating tool builds the same NDJSON \
              request a CLI user would send and routes it through RuntimeSession::handle_line, \
@@ -1303,7 +1549,18 @@ impl ServerHandler for MoniMcpServer {
             ));
         }
         let arguments = request.arguments.unwrap_or_default();
-        let payload = self.dispatch_tool_call(&name, &arguments);
+        // Tool dispatch blocks on engine-thread replies and child processes;
+        // keep that work off the async runtime's worker threads.
+        let jobs = self.jobs.clone();
+        let state = Arc::clone(&self.state);
+        let payload = tokio::task::spawn_blocking(move || {
+            let server = MoniMcpServer { jobs, state };
+            server.dispatch_tool_call(&name, &arguments)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            dispatch_panicked_payload(format!("tool dispatch panicked: {error}"))
+        });
         Ok(CallToolResponse::Complete(tool_result_from_payload(
             payload,
         )))
@@ -1317,7 +1574,12 @@ mod tests {
     use std::fs;
 
     fn session() -> RuntimeSession {
-        bootstrap::mcp_session(None).expect("mcp session builds")
+        bootstrap::mcp_session(
+            &moni_core::profile::Profile::named("serve").expect("serve profile"),
+            None,
+            &bootstrap::Workspace::current().expect("workspace"),
+        )
+        .expect("mcp session builds")
     }
 
     fn args(pairs: &[(&str, Value)]) -> JsonObject {
@@ -1354,6 +1616,75 @@ mod tests {
         fs::remove_file(std::env::current_dir().expect("cwd").join(relative)).ok();
     }
 
+    #[test]
+    fn project_mcp_inputs_apply_patches_and_require_a_fresh_lockfile() {
+        let root = moni_core::scratch::scratch_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "mcp-project",
+        );
+        fs::write(
+            root.join("game.mngp"),
+            json!({
+                "format": "moni-game-project",
+                "version": 1,
+                "name": "patched",
+                "engine": env!("CARGO_PKG_VERSION"),
+                "profile": "default",
+                "scene": "scenes/main.mnsc",
+                "patches": [{ "plugin": "core.render", "enabled": false }],
+            })
+            .to_string(),
+        )
+        .expect("write project manifest");
+        let project = moni_core::project::GameProject::load(&root).expect("load project");
+        project
+            .write_lockfile(&root, &bootstrap::plugin_registry())
+            .expect("write lockfile");
+        fs::create_dir_all(root.join("scenes")).expect("scenes dir");
+        fs::write(
+            root.join("scenes/main.mnsc"),
+            json!({
+                "format": "moni-scene",
+                "version": 2,
+                "name": "main",
+                "camera": {},
+                "entities": [],
+            })
+            .to_string(),
+        )
+        .expect("write scene");
+
+        let (profile, scene) = project_mcp_inputs_in(&root).expect("project inputs");
+        assert_eq!(scene.as_deref(), Some("scenes/main.mnsc"));
+        // The patch must disable core.render in the effective tree the MCP
+        // session registers; session registration itself follows the same
+        // `register_profile` path the `session()` factory exercises.
+        let effective = profile
+            .resolve(
+                &moni_core::profile::Target::current(),
+                &bootstrap::plugin_registry(),
+            )
+            .expect("resolve project profile");
+        assert!(
+            !effective.contains(moni_core::host::CORE_RENDER),
+            "the project patch disables core.render in the effective tree"
+        );
+        assert!(
+            effective.contains(moni_core::host::CORE_SIMULATION),
+            "the remaining default plugins stay in the effective tree"
+        );
+
+        // A corrupted lockfile must block the MCP project session exactly
+        // like it blocks `moni run` and the editor.
+        fs::write(root.join("moni.lock"), "{ not valid json").expect("corrupt lockfile");
+        let error = project_mcp_inputs_in(&root).expect_err("a corrupted lockfile must fail");
+        assert!(
+            format!("{error:#}").contains("could not parse lockfile"),
+            "the error names the lockfile: {error:#}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn health_descriptor() -> ComponentDescriptor {
         ComponentDescriptor::dynamic(
             "game.health",
@@ -1388,16 +1719,16 @@ mod tests {
         assert_eq!(info["result"]["tick"], json!(0));
         assert_eq!(info["result"]["tickRate"], json!(60));
 
-        let save_path = format!("target/moni-mcp-save-{}.json", std::process::id());
+        let save_path = format!("target/moni-mcp-save-{}.mnsc", std::process::id());
         let save = session_tools::scene_save(&mut session, &save_path);
         assert!(payload_is_ok(&save), "{save}");
-        assert!(
-            std::env::current_dir()
-                .expect("cwd")
-                .join(&save_path)
-                .is_file(),
-            "the protocol save wrote a snapshot file"
-        );
+        let saved_path = std::env::current_dir().expect("cwd").join(&save_path);
+        assert!(saved_path.is_file(), "scene_save wrote a .mnsc scene file");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&saved_path).expect("read saved scene"))
+                .expect("parse saved scene");
+        assert_eq!(saved["format"], json!("moni-scene"));
+        assert_eq!(saved["version"], json!(2));
         remove_test_file(&save_path);
 
         let despawn = session_tools::entity_despawn(&mut session, 1, None);
@@ -1547,18 +1878,37 @@ mod tests {
     }
 
     #[test]
-    fn scene_save_writes_a_snapshot_file_through_the_protocol() {
+    fn scene_save_writes_a_registry_aware_scene_file() {
         let mut session = session();
         session_tools::entity_spawn(&mut session, json!({ "name": "saved" }), None);
-        let path = format!("target/moni-mcp-save-explicit-{}.json", std::process::id());
+        let path = format!("target/moni-mcp-save-explicit-{}.mnsc", std::process::id());
         let save = session_tools::scene_save(&mut session, &path);
         assert!(payload_is_ok(&save), "{save}");
         assert_eq!(save["result"]["path"], json!(path));
-        assert!(
-            std::env::current_dir().expect("cwd").join(&path).is_file(),
-            "protocol save wrote the snapshot"
-        );
+        let saved_path = std::env::current_dir().expect("cwd").join(&path);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&saved_path).expect("read saved scene"))
+                .expect("parse saved scene");
+        assert_eq!(saved["format"], json!("moni-scene"));
+        assert_eq!(saved["version"], json!(2));
         remove_test_file(&path);
+    }
+
+    #[test]
+    fn scene_save_requires_an_explicit_path() {
+        // The schema declares 'path' required, so agents see the contract
+        // up front; the dispatch branch additionally rejects a missing path
+        // with invalid_arguments (covered end-to-end in tests/mcp_stdio.rs).
+        let scene_save = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == "scene_save")
+            .expect("scene_save tool exists");
+        let schema = serde_json::to_value(&*scene_save.input_schema).expect("schema json");
+        let required = schema["required"].as_array().expect("required list");
+        assert!(
+            required.iter().any(|entry| entry == "path"),
+            "scene_save declares 'path' as required: {schema}"
+        );
     }
 
     #[test]
@@ -1599,10 +1949,7 @@ mod tests {
         let mut session = session();
         let capabilities = session_tools::capabilities(&mut session);
         assert!(payload_is_ok(&capabilities), "{capabilities}");
-        assert_eq!(
-            capabilities["result"]["protocol"],
-            json!("moni-engine-control/1")
-        );
+        assert_eq!(capabilities["result"]["protocol"], json!("moni-control/1"));
         assert_eq!(capabilities["result"]["session"]["profile"], json!("serve"));
         assert!(
             capabilities["result"]["commands"].get("spawn").is_some(),
@@ -1695,13 +2042,14 @@ mod tests {
             .to_string();
         assert!(render_svg.contains("NOT the GPU frame"), "{render_svg}");
 
-        // scene_save names the snapshot-format caveat.
+        // scene_save names the scene-format contract and the snapshot caveat.
         let scene_save = find("scene_save")
             .description
             .expect("description")
             .to_string();
         assert!(
-            scene_save.contains("NOT the .mnsc scene format"),
+            scene_save.contains(".mnsc scene format")
+                && scene_save.contains("NOT the world-snapshot"),
             "{scene_save}"
         );
     }
@@ -1738,24 +2086,56 @@ mod tests {
         assert_eq!(error["error"]["code"], json!("invalid_arguments"));
 
         // Missing output argument is refused.
-        let result = screenshot_tool(None, &args(&[])).expect_err("missing output");
+        let result =
+            screenshot_tool(None, &args(&[]), SCREENSHOT_TIMEOUT).expect_err("missing output");
         assert_eq!(payload_error(&result)["code"], json!("invalid_arguments"));
 
         // Without a session scene the screenshot has no default scene.
-        let result = screenshot_tool(None, &args(&[("output", json!("target/shot.png"))]))
-            .expect_err("no session scene");
+        let result = screenshot_tool(
+            None,
+            &args(&[("output", json!("target/shot.png"))]),
+            SCREENSHOT_TIMEOUT,
+        )
+        .expect_err("no session scene");
         assert_eq!(payload_error(&result)["code"], json!("invalid_arguments"));
 
         // frames must be at least 1.
         let result = screenshot_tool(
             Some("testing/assets/benchmark-2d.mnsc".to_string()),
             &args(&[("output", json!("target/shot.png")), ("frames", json!(0))]),
+            SCREENSHOT_TIMEOUT,
         )
         .expect_err("zero frames");
         assert_eq!(payload_error(&result)["code"], json!("invalid_arguments"));
-        let result =
-            run_client_tool(None, &args(&[("frames", json!(0))])).expect_err("zero frames");
+        let result = run_client_tool(None, &args(&[("frames", json!(0))]), RUN_CLIENT_TIMEOUT)
+            .expect_err("zero frames");
         assert_eq!(payload_error(&result)["code"], json!("invalid_arguments"));
+    }
+
+    /// A hung child process is killed when its timeout elapses and the tool
+    /// reports `screenshot_timeout`; the pipe reader threads keep the child
+    /// from blocking on a full pipe during the wait.
+    #[test]
+    fn screenshot_timeout_kills_a_hung_child_process() {
+        // A real editor child process takes far longer than 5 ms to start a
+        // window and render, so the kill path runs against a live child.
+        let result = screenshot_tool(
+            Some("testing/assets/benchmark-2d.mnsc".to_string()),
+            &args(&[
+                ("output", json!("target/shot-timeout.png")),
+                ("frames", json!(1000)),
+            ]),
+            Duration::from_millis(5),
+        )
+        .expect_err("the child outlives a 5 ms timeout");
+        assert_eq!(payload_error(&result)["code"], json!("screenshot_timeout"));
+        assert!(
+            !std::env::current_dir()
+                .expect("cwd")
+                .join("target/shot-timeout.png")
+                .is_file(),
+            "a killed child wrote no capture"
+        );
     }
 
     #[test]

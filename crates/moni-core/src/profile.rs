@@ -1,11 +1,95 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::PluginError;
 
 pub const PLUGIN_API_VERSION: u32 = 1;
+
+/// The committed profile data (bundles, named profiles, and patch layers),
+/// embedded at build time from `profiles/profiles.json`. This is the single
+/// source of truth for `Profile::named`, the bundle expansion, the profile
+/// list, and the editor's tool patch layer; core code names no concrete
+/// plugin, it only reads the data.
+const PROFILES_JSON: &str = include_str!("../../../profiles/profiles.json");
+
+#[derive(Debug, Deserialize)]
+struct ProfilesData {
+    format: String,
+    version: u32,
+    bundles: BTreeMap<String, BundleData>,
+    profiles: BTreeMap<String, Vec<String>>,
+    patches: BTreeMap<String, Vec<ProfilePatch>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleData {
+    plugins: Vec<String>,
+}
+
+fn profiles_data() -> &'static ProfilesData {
+    static DATA: std::sync::OnceLock<ProfilesData> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        let data: ProfilesData = serde_json::from_str(PROFILES_JSON)
+            .expect("profiles/profiles.json must be valid moni-profiles data");
+        assert_eq!(
+            data.format, "moni-profiles",
+            "profiles/profiles.json carries the moni-profiles format tag"
+        );
+        assert_eq!(
+            data.version, 1,
+            "profiles/profiles.json is format version 1"
+        );
+        data
+    })
+}
+
+/// Every named profile in the committed data, in declaration order.
+pub fn named_profiles() -> Vec<&'static str> {
+    profiles_data()
+        .profiles
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// Every named bundle in the committed data, in declaration order.
+pub fn named_bundles() -> Vec<&'static str> {
+    profiles_data().bundles.keys().map(String::as_str).collect()
+}
+
+/// Expands one named bundle from the committed profiles data.
+pub fn bundle_plugins(name: &str) -> Result<&'static [String], PluginError> {
+    profiles_data()
+        .bundles
+        .get(name)
+        .map(|bundle| bundle.plugins.as_slice())
+        .ok_or_else(|| PluginError::new(format!("unknown bundle '{name}'")))
+}
+
+/// The named patch layer `name` from the committed data, or `None`.
+pub fn patch_layer(name: &str) -> Option<&'static [ProfilePatch]> {
+    profiles_data().patches.get(name).map(Vec::as_slice)
+}
+
+/// The plugin-manifest table the resolver consults; the composition root
+/// builds it from the manifests the plugin crates export. Core carries no
+/// concrete manifest.
+#[derive(Clone, Copy)]
+pub struct PluginRegistrySource {
+    manifests: &'static [PluginManifest],
+}
+
+impl PluginRegistrySource {
+    pub fn new(manifests: &'static [PluginManifest]) -> Self {
+        Self { manifests }
+    }
+
+    pub fn manifest(&self, id: &str) -> Option<&PluginManifest> {
+        self.manifests.iter().find(|manifest| manifest.id == id)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -195,11 +279,38 @@ fn parse_version_constraint(requirement: &str) -> Result<VersionConstraint, Plug
     Ok(VersionConstraint { comparators })
 }
 
-fn caret_upper_bound(version: [u32; 3]) -> [u32; 3] {
+fn caret_upper_bound(version: [u32; 3]) -> Result<[u32; 3], PluginError> {
     match version {
-        [0, 0, patch] => [0, 0, patch + 1],
-        [0, minor, _] => [0, minor + 1, 0],
-        [major, _, _] => [major + 1, 0, 0],
+        [0, 0, patch] => Ok([
+            0,
+            0,
+            patch.checked_add(1).ok_or_else(|| {
+                PluginError::with_code(
+                    "invalid_version",
+                    "caret requirement patch component overflows u32",
+                )
+            })?,
+        ]),
+        [0, minor, _] => Ok([
+            0,
+            minor.checked_add(1).ok_or_else(|| {
+                PluginError::with_code(
+                    "invalid_version",
+                    "caret requirement minor component overflows u32",
+                )
+            })?,
+            0,
+        ]),
+        [major, _, _] => Ok([
+            major.checked_add(1).ok_or_else(|| {
+                PluginError::with_code(
+                    "invalid_version",
+                    "caret requirement major component overflows u32",
+                )
+            })?,
+            0,
+            0,
+        ]),
     }
 }
 
@@ -215,7 +326,7 @@ pub fn version_matches(requirement: &str, version: &str) -> Result<bool, PluginE
             Comparator::Greater => version > *bound,
             Comparator::Less => version < *bound,
             Comparator::Exact => version == *bound,
-            Comparator::Caret => version >= *bound && version < caret_upper_bound(*bound),
+            Comparator::Caret => version >= *bound && version < caret_upper_bound(*bound)?,
         };
         if !satisfied {
             return Ok(false);
@@ -229,7 +340,7 @@ pub fn validate_version_requirement(requirement: &str) -> Result<(), PluginError
     parse_version_constraint(requirement).map(|_| ())
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct ProfilePatch {
     pub plugin: String,
     #[serde(default = "default_enabled")]
@@ -244,7 +355,7 @@ fn default_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct Profile {
     pub name: String,
     pub bundles: Vec<String>,
@@ -255,17 +366,14 @@ pub struct Profile {
 
 impl Profile {
     pub fn named(name: &str) -> Result<Self, PluginError> {
-        let bundles = match name {
-            "minimal" => vec!["minimal"],
-            "default" => vec!["default"],
-            "headless" => vec!["headless"],
-            "editor" => vec!["editor"],
-            "serve" => vec!["serve"],
-            _ => return Err(PluginError::new(format!("unknown profile '{name}'"))),
-        };
+        let data = profiles_data();
+        let bundles = data
+            .profiles
+            .get(name)
+            .ok_or_else(|| PluginError::new(format!("unknown profile '{name}'")))?;
         Ok(Self {
             name: name.to_string(),
-            bundles: bundles.into_iter().map(str::to_string).collect(),
+            bundles: bundles.clone(),
             plugins: Vec::new(),
             patches: Vec::new(),
             revoked_permissions: Vec::new(),
@@ -298,11 +406,14 @@ impl Profile {
         self
     }
 
-    pub fn resolve(&self, target: &Target) -> Result<EffectiveProfile, PluginError> {
-        let registry = static_registry();
+    pub fn resolve(
+        &self,
+        target: &Target,
+        registry: &PluginRegistrySource,
+    ) -> Result<EffectiveProfile, PluginError> {
         let mut requested = BTreeSet::new();
         for bundle in &self.bundles {
-            for plugin in static_bundle(bundle)? {
+            for plugin in bundle_plugins(bundle)? {
                 requested.insert(plugin.to_string());
             }
         }
@@ -310,7 +421,7 @@ impl Profile {
         let mut enabled = requested.clone();
         let mut configs: BTreeMap<String, Value> = BTreeMap::new();
         for patch in &self.patches {
-            if !registry.contains_key(&patch.plugin) {
+            if registry.manifest(&patch.plugin).is_none() {
                 return Err(PluginError::new(format!(
                     "patch '{}' references an unknown plugin",
                     patch.plugin
@@ -347,7 +458,7 @@ impl Profile {
         }
 
         let mut state = ResolveState {
-            registry: &registry,
+            registry,
             requested: &enabled,
             visiting: Vec::new(),
             ordered: Vec::new(),
@@ -359,7 +470,7 @@ impl Profile {
         let mut plugins = Vec::new();
         for id in state.ordered {
             let mut manifest = registry
-                .get(&id)
+                .manifest(&id)
                 .expect("dependency resolver only returns registered plugins")
                 .clone();
             for (plugin_id, permission) in &self.revoked_permissions {
@@ -463,7 +574,7 @@ impl EffectivePlugin {
 }
 
 struct ResolveState<'a> {
-    registry: &'a BTreeMap<String, PluginManifest>,
+    registry: &'a PluginRegistrySource,
     requested: &'a BTreeSet<String>,
     visiting: Vec<String>,
     ordered: Vec<String>,
@@ -490,12 +601,12 @@ impl ResolveState<'_> {
         }
         let manifest = self
             .registry
-            .get(id)
+            .manifest(id)
             .ok_or_else(|| PluginError::new(format!("missing required plugin '{id}'")))?;
         manifest.validate()?;
         self.visiting.push(id.to_string());
         for dependency in &manifest.dependencies {
-            let dependency_manifest = self.registry.get(&dependency.id).ok_or_else(|| {
+            let dependency_manifest = self.registry.manifest(&dependency.id).ok_or_else(|| {
                 PluginError::new(format!(
                     "plugin '{id}' requires missing plugin '{}'",
                     dependency.id
@@ -519,91 +630,75 @@ impl ResolveState<'_> {
     }
 }
 
-fn static_bundle(name: &str) -> Result<&'static [&'static str], PluginError> {
-    match name {
-        "minimal" | "headless" => Ok(&[]),
-        "default" => Ok(&["core.simulation", "core.render", "core.fbx"]),
-        "editor" => Ok(&["core.simulation", "core.render", "core.fbx", "core.editor"]),
-        "serve" => Ok(&["core.simulation"]),
-        _ => Err(PluginError::new(format!("unknown bundle '{name}'"))),
-    }
-}
-
-fn static_registry() -> BTreeMap<String, PluginManifest> {
-    let manifests = [
-        PluginManifest {
-            id: "core.simulation".into(),
-            version: "0.1.0".into(),
-            api_version: PLUGIN_API_VERSION,
-            dependencies: vec![],
-            conflicts: vec![],
-            permissions: vec!["script.execute".into()],
-            resources: vec!["quickjs".into()],
-            modules: vec![module(ModuleDomain::Runtime)],
-        },
-        PluginManifest {
-            id: "core.render".into(),
-            version: "0.1.0".into(),
-            api_version: PLUGIN_API_VERSION,
-            dependencies: vec![PluginDependency {
-                id: "core.fbx".into(),
-                version: "^0.1.0".into(),
-                optional: true,
-            }],
-            conflicts: vec![],
-            permissions: vec!["gpu.create".into()],
-            resources: vec!["wgpu".into()],
-            modules: vec![module(ModuleDomain::Runtime), module(ModuleDomain::Editor)],
-        },
-        PluginManifest {
-            id: "core.fbx".into(),
-            version: "0.1.0".into(),
-            api_version: PLUGIN_API_VERSION,
-            dependencies: vec![],
-            conflicts: vec![],
-            permissions: vec!["asset.read.workspace".into()],
-            resources: vec!["fbx".into()],
-            modules: vec![
-                module(ModuleDomain::Runtime),
-                module(ModuleDomain::Editor),
-                module(ModuleDomain::Build),
-                module(ModuleDomain::Developer),
-                module(ModuleDomain::Test),
-            ],
-        },
-        PluginManifest {
-            id: "core.editor".into(),
-            version: "0.1.0".into(),
-            api_version: PLUGIN_API_VERSION,
-            dependencies: vec![PluginDependency {
-                id: "core.render".into(),
-                version: "^0.1.0".into(),
-                optional: false,
-            }],
-            conflicts: vec![],
-            permissions: vec!["editor.view".into()],
-            resources: vec!["scene-editor".into()],
-            modules: vec![module(ModuleDomain::Editor)],
-        },
-    ];
-    manifests
-        .into_iter()
-        .map(|manifest| (manifest.id.clone(), manifest))
-        .collect()
-}
-
-fn module(domain: ModuleDomain) -> ModuleDescriptor {
-    ModuleDescriptor {
-        domain,
-        platforms: vec![],
-        architectures: vec![],
-        configurations: vec![],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal manifest table for resolver tests. Tests may name concrete
+    /// plugins; production code goes through the composition root's table.
+    fn test_registry() -> PluginRegistrySource {
+        static MANIFESTS: std::sync::OnceLock<Vec<PluginManifest>> = std::sync::OnceLock::new();
+        PluginRegistrySource::new(MANIFESTS.get_or_init(|| {
+            let module = |domain: ModuleDomain| ModuleDescriptor {
+                domain,
+                platforms: vec![],
+                architectures: vec![],
+                configurations: vec![],
+            };
+            vec![
+                PluginManifest {
+                    id: "core.scripting".into(),
+                    version: "0.1.0".into(),
+                    api_version: PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec![],
+                    resources: vec![],
+                    modules: vec![module(ModuleDomain::Runtime)],
+                },
+                PluginManifest {
+                    id: "core.simulation".into(),
+                    version: "0.1.0".into(),
+                    api_version: PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec![],
+                    resources: vec![],
+                    modules: vec![module(ModuleDomain::Runtime)],
+                },
+                PluginManifest {
+                    id: "core.render".into(),
+                    version: "0.1.0".into(),
+                    api_version: PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec![],
+                    resources: vec![],
+                    modules: vec![module(ModuleDomain::Runtime)],
+                },
+                PluginManifest {
+                    id: "core.fbx".into(),
+                    version: "0.1.0".into(),
+                    api_version: PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec![],
+                    resources: vec![],
+                    modules: vec![module(ModuleDomain::Runtime)],
+                },
+                PluginManifest {
+                    id: "core.editor".into(),
+                    version: "0.1.0".into(),
+                    api_version: PLUGIN_API_VERSION,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    permissions: vec![],
+                    resources: vec![],
+                    modules: vec![module(ModuleDomain::Editor)],
+                },
+            ]
+        }))
+    }
 
     #[test]
     fn version_constraints_follow_the_documented_subset() {
@@ -636,7 +731,7 @@ mod tests {
         // keeps it registered-but-unstarted until play begins.
         let profile = Profile::named("editor").expect("editor profile");
         let effective = profile
-            .resolve(&Target::current())
+            .resolve(&Target::current(), &test_registry())
             .expect("editor resolves");
         assert!(effective.contains("core.simulation"));
     }
@@ -650,8 +745,15 @@ mod tests {
             config: Some(json!({ "tickRate": 60 })),
         });
         let error = profile
-            .resolve(&Target::current())
+            .resolve(&Target::current(), &test_registry())
             .expect_err("config on disabled plugin must fail");
         assert!(error.to_string().contains("also disables"));
+    }
+
+    #[test]
+    fn caret_upper_bound_overflow_is_a_structured_error() {
+        let error = version_matches("^4294967295.0.0", "4294967295.0.0")
+            .expect_err("an overflowing caret bound must fail with a structured error");
+        assert_eq!(error.code(), "invalid_version");
     }
 }

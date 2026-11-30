@@ -2,10 +2,24 @@
   "format": "moni-game-project",
   "version": 1,
   "name": "minimal-game",
-  "engine": "0.1.0",
+  "engine": "0.0.0-placeholder",
   "profile": "default",
   "scene": "scenes/main.mnsc",
   "plugins": [],
   "patches": [],
-  "dependencies": {}
+  "dependencies": {},
+  "build": {
+    "targets": ["windows-x86_64"],
+    "configuration": "release",
+    "product": {
+      "name": "Minimal Game",
+      "version": "0.1.0",
+      "publisher": "CN=Moni"
+    },
+    "content": {
+      "include": ["scenes/**", "scripts/**", "assets/**"],
+      "exclude": []
+    },
+    "installer": "msix"
+  }
 }

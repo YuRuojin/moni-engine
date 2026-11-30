@@ -1,0 +1,13 @@
+[package]
+name = "moni-build"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+description = "Build executor and content-pack step for the moni engine"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+moni-core = { path = "../../crates/moni-core" }
+serde_json = "1"

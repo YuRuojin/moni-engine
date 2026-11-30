@@ -16,8 +16,6 @@
 //! system — both paths end in the same memento stacks.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use moni_core::engine::{
@@ -49,9 +47,6 @@ pub struct EditorDocument {
     /// Scene name written into the `name` field on every save; read from the
     /// opened file and independent of the file path.
     scene_name: String,
-    /// Absolute location of `scene_path`, resolved once so saves never depend
-    /// on a changed working directory.
-    resolved_path: PathBuf,
     /// Revision the scene file last reflected; `is_dirty` compares it with
     /// the live session revision.
     last_saved_revision: u64,
@@ -70,15 +65,15 @@ impl EditorDocument {
     /// opens it for editing. A failed load returns the error and leaves the
     /// session untouched.
     pub fn new(mut session: RuntimeSession, scene_path: &str) -> anyhow::Result<Self> {
+        // Read the scene name first so an unreadable path fails before the
+        // session world changes.
+        let scene_name = read_scene_name(session.user_data().as_ref(), scene_path)?;
         session.load_scene(scene_path)?;
-        let resolved_path = moni_core::workspace_path(scene_path)?;
-        let scene_name = read_scene_name(&resolved_path)?;
         Ok(Self {
             last_saved_revision: session.revision(),
             session,
             scene_path: scene_path.to_string(),
             scene_name,
-            resolved_path,
             selection: BTreeSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -257,6 +252,22 @@ impl EditorDocument {
         // Capture before the start so the restore point is the exact pre-play
         // state, including any world change the provider's `start` makes.
         self.pre_play_world = Some(self.session.world().clone());
+        // The scripting provider owns the script runtime service and starts
+        // before simulation (simulation's systems order after the script
+        // tick); exiting play stops both, dropping script heap state.
+        if self
+            .session
+            .host_mut()
+            .has_plugin(moni_core::host::CORE_SCRIPTING)
+            && let Err(error) = self
+                .session
+                .host_mut()
+                .start_plugin(moni_core::host::CORE_SCRIPTING)
+        {
+            self.pre_play_world = None;
+            return Err(anyhow::Error::new(error)
+                .context("could not enter play mode: the scripting provider failed to start"));
+        }
         if let Err(error) = self
             .session
             .host_mut()
@@ -304,6 +315,18 @@ impl EditorDocument {
             .host_mut()
             .stop_plugin(moni_core::host::CORE_SIMULATION)
             .map_err(anyhow::Error::new)?;
+        // Stopping scripting releases the runtime service with every script
+        // host; the next play starts a fresh runtime.
+        if self
+            .session
+            .host_mut()
+            .has_plugin(moni_core::host::CORE_SCRIPTING)
+        {
+            self.session
+                .host_mut()
+                .stop_plugin(moni_core::host::CORE_SCRIPTING)
+                .map_err(anyhow::Error::new)?;
+        }
         self.paused = false;
         let pre_play = self
             .pre_play_world
@@ -328,14 +351,12 @@ impl EditorDocument {
                 scene_path
             );
         }
-        // Resolve the path and read the scene name first so a bad path fails
-        // before the session world changes.
-        let resolved_path = moni_core::workspace_path(scene_path)?;
-        let scene_name = read_scene_name(&resolved_path)?;
+        // Read the scene name first so a bad path fails before the session
+        // world changes.
+        let scene_name = read_scene_name(self.session.user_data().as_ref(), scene_path)?;
         self.session.load_scene(scene_path)?;
         self.scene_path = scene_path.to_string();
         self.scene_name = scene_name;
-        self.resolved_path = resolved_path;
         self.selection.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -344,24 +365,22 @@ impl EditorDocument {
     }
 
     /// Saves the scene to the current path. The registry-aware scene value is
-    /// serialized to a sibling temp file first and then renamed over the
-    /// target, so a failed save leaves the previous file intact and the
-    /// document dirty. Saving never mutates the world: the scene value is
-    /// computed from read-only world and registry access.
+    /// written atomically, so a failed save leaves the previous file intact
+    /// and the document dirty. Saving never mutates the world: the scene
+    /// value is computed from read-only world and registry access.
     pub fn save(&mut self) -> anyhow::Result<()> {
         self.check_editable()?;
-        self.save_to(&self.resolved_path.clone())
+        let path = self.scene_path.clone();
+        self.save_to(&path)
     }
 
-    /// Saves to `path` (workspace-relative, same rules as scene loading) and
+    /// Saves to `path` (source-relative, same rules as scene loading) and
     /// switches the document's path bookkeeping on success. The scene name is
     /// document state and stays unchanged; a failed save keeps the old path.
     pub fn save_as(&mut self, path: &str) -> anyhow::Result<()> {
         self.check_editable()?;
-        let resolved_path = moni_core::workspace_path(path)?;
-        self.save_to(&resolved_path)?;
+        self.save_to(path)?;
         self.scene_path = path.to_string();
-        self.resolved_path = resolved_path;
         Ok(())
     }
 
@@ -621,25 +640,20 @@ impl EditorDocument {
         Ok(())
     }
 
-    /// Serializes the registry-aware scene value and replaces `path`
-    /// atomically. The parent directory is deliberately not created: a save
-    /// to a missing directory fails without touching the previous file.
-    fn save_to(&mut self, path: &Path) -> anyhow::Result<()> {
+    /// Serializes the registry-aware scene value and writes it atomically
+    /// through the session's user data source (which creates missing parent
+    /// directories).
+    fn save_to(&mut self, path: &str) -> anyhow::Result<()> {
         let value = moni_core::scene::scene_value_with_registry(
             self.session.engine().world(),
             &self.scene_name,
             self.session.engine().registry(),
         )?;
         let contents = serde_json::to_string_pretty(&value)?;
-        let temp = temp_path(path);
-        fs::write(&temp, contents)
-            .with_context(|| format!("could not write {}", temp.display()))?;
-        if let Err(error) = fs::rename(&temp, path) {
-            fs::remove_file(&temp).ok();
-            return Err(
-                anyhow::Error::new(error).context(format!("could not replace {}", path.display()))
-            );
-        }
+        self.session
+            .user_data()
+            .write(path, contents.as_bytes())
+            .with_context(|| format!("could not replace scene '{path}'"))?;
         self.last_saved_revision = self.session.revision();
         Ok(())
     }
@@ -666,21 +680,23 @@ fn canonical_component(engine: &Engine, component: &str) -> String {
         .unwrap_or_else(|| component.to_string())
 }
 
-/// Sibling temp file for the atomic save: `<path>.moni-tmp`.
-fn temp_path(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.moni-tmp", path.display()))
-}
-
 /// Reads the scene's `name` field; the document keeps it for every save.
-fn read_scene_name(path: &Path) -> anyhow::Result<String> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("could not read scene {}", path.display()))?;
+fn read_scene_name(
+    source: &dyn moni_core::content::ContentSource,
+    path: &str,
+) -> anyhow::Result<String> {
+    let contents = String::from_utf8(
+        source
+            .read(path)
+            .with_context(|| format!("could not read scene '{path}'"))?,
+    )
+    .with_context(|| format!("scene '{path}' is not UTF-8 text"))?;
     let value: Value = serde_json::from_str(&contents)
-        .with_context(|| format!("could not parse scene {}", path.display()))?;
+        .with_context(|| format!("could not parse scene '{path}'"))?;
     let name = value
         .get("name")
         .and_then(Value::as_str)
-        .context(format!("scene {} has no name field", path.display()))?
+        .with_context(|| format!("scene '{path}' has no name field"))?
         .to_string();
     if name.trim().is_empty() {
         bail!("scene name must not be empty");

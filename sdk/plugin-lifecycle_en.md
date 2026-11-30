@@ -9,20 +9,20 @@
 Each `SystemDescriptor` declares:
 
 - `id` and `plugin_id`
-- `stage`: `startup`, `fixed_update`, `render`, or `shutdown`
+- `stage`: `startup`, `fixed_update`, `late_update`, `render`, or `shutdown`
 - `affinity`: `Logic` or `Render`
 - `after`: dependencies within one stage or across stages
 - `access`: `Read` or `Write` access to `World`, `Scripts`, `Gpu`, or `Assets`
 
 Dependencies must exist and be acyclic. Conflicting reads/writes of one resource require an explicit dependency order. Cross-stage dependencies are allowed, but a stage executes only its own systems and does not repeat startup work.
 
-Access declarations are enforced by the host at runtime: `PluginContext` no longer exposes the whole `&mut Engine`; `world()`, `world_mut()`, `run_ticks()`, and `shutdown_scripts()` each require the corresponding declared access and fail with `PluginError` otherwise. `start`/`stop` are trusted lifecycle calls and receive full access. Native static plugins remain trusted code; permissions and access declarations express intent, auditing, and dependency checks — they are not a sandbox.
+Access declarations are enforced by the host at runtime: `PluginContext` no longer exposes the whole `&mut Engine`; `world()`, `world_mut()`, `advance_tick()`, and `shutdown_scripts()` each require the corresponding declared access and fail with `PluginError` otherwise. `start`/`stop` are trusted lifecycle calls and receive full access. Native static plugins remain trusted code; permissions and access declarations express intent, auditing, and dependency checks — they are not a sandbox.
 
 ## Two-phase registration and rollback
 
 The plugin lifecycle has two phases. Registration (`PluginHost::register_plugin`): validate the plugin ID, grant permissions, then call `Plugin::register`. The plugin contributes component schemas, services, control commands, and migrators through `PluginRegistry`; contributions must not depend on a loaded World. The host records every contribution per plugin, and a failure mid-registration revokes everything the plugin recorded plus its permissions, so registration is all-or-nothing per plugin. Contributions take effect immediately after registration — scenes can therefore be loaded and validated against the effective registry before startup — but the plugin's systems are not scheduled, and shutdown will not call its `stop`.
 
-Startup (`PluginHost::start_plugin`): validate and add the system declarations, snapshot the engine, then call `Plugin::start` with full access. On startup failure the host calls `stop` first, then restores the snapshot: world contents, the event stream, and the revision return to their pre-start state, services provided and commands registered during the failed start are removed together with the registration-phase contributions (components, services, commands, migrators), and permissions plus system declarations are revoked. The plugin instance stays registered for disposal; retrying requires unregistering and re-registering, which re-runs `register`.
+Startup (`PluginHost::start_plugin`): validate and add the system declarations, snapshot the engine, then call `Plugin::start` with full access. On startup failure the host calls `stop` first, then restores the snapshot: world contents, the event stream, and the revision return to their pre-start state; services provided and commands registered during the failed start and the system declarations are removed, while registration-phase contributions (components, services, commands, migrators) and granted permissions remain. The plugin instance stays registered for disposal; retrying requires unregistering and re-registering, which re-runs `register`.
 
 The inverse of startup, `PluginHost::stop_plugin`, applies only to started plugins: it calls `Plugin::stop` with full access, removes the plugin's systems from the schedule (invalidating the schedule cache), and marks it not-started. Registration-phase contributions (components, services, commands, migrators) and granted permissions remain, so the plugin stays registered and can be started again directly with `start_plugin`, which re-schedules its systems. An unknown ID and a registered-but-unstarted plugin fail explicitly with `plugin_not_registered` / `plugin_not_started` semantics and leave the host untouched; host paths that stop-and-restore world state (such as the editor's play mode) remain responsible for restoring the world themselves.
 
@@ -50,7 +50,7 @@ The registration phase can record per-component version migration steps through 
 
 The single-thread scheduler executes systems in topological order; only started plugins own systems. Validation and ordering results are cached per stage; registration, startup, or removal invalidates them lazily, so hot stages stop re-validating every frame. `shutdown` runs in reverse, then started plugins stop in reverse registration order — registered-but-unstarted plugins are dropped without lifecycle calls — before contributions, services, commands, and plugin registrations are cleared. `PluginHost::drop` follows the same path.
 
-`core.simulation` advances fixed ticks in the logic stage and cleans QuickJS hosts on stop. `core.render` registers without a window, attaches one via `set_window` once the surface exists, creates and uses GPU resources in the startup phase, and releases them on stop. The client unloads the simulation plugin through the real unregister path.
+`core.simulation` advances the logic tick counter in `LateUpdate` and cleans QuickJS hosts in the `Shutdown` stage and on stop. `core.render` registers without a window, attaches one via `set_window` once the surface exists, creates and uses GPU resources in the startup phase, and releases them on stop. The client unloads the simulation plugin through the real unregister path.
 
 ## Session and control plane
 

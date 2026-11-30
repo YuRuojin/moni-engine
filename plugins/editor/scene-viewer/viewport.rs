@@ -398,12 +398,13 @@ pub fn segment_distance_px(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
+/// Screen-space gizmo segment: the axis id and its two endpoint pixel
+/// positions, shared between the gizmo drawing and hit-testing passes.
+pub type GizmoSegments = Vec<(usize, ((f32, f32), (f32, f32)))>;
+
 /// Closest gizmo axis to the pointer among the given screen segments, or
 /// `None` when every segment is farther than [`GIZMO_HIT_RADIUS_PX`].
-pub fn closest_gizmo_axis(
-    segments: &[(usize, ((f32, f32), (f32, f32)))],
-    p: (f32, f32),
-) -> Option<usize> {
+pub fn closest_gizmo_axis(segments: &GizmoSegments, p: (f32, f32)) -> Option<usize> {
     let mut best: Option<(f32, usize)> = None;
     for &(axis, (a, b)) in segments {
         let distance = segment_distance_px(a, b, p);

@@ -1,0 +1,5 @@
+# Pinned toolchain for reproducible local and CI builds. Bumped by updating
+# the channel and running `rustup toolchain install`.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -82,9 +82,33 @@ impl Plugin for HealthPlugin {
     }
 }
 
+/// A writable directory source over the crate directory, which is the test
+/// binary's working directory.
+fn crate_source() -> moni_core::content::SharedContent {
+    std::sync::Arc::new(
+        moni_core::content::DirectoryContentSource::new(
+            std::env::current_dir().expect("cwd"),
+            true,
+        )
+        .expect("open the crate directory"),
+    )
+}
+
 fn session_with_health(version: u32) -> RuntimeSession {
-    let mut session =
-        RuntimeSession::new(Engine::new(), Profile::named("minimal").expect("minimal"));
+    session_with_health_and_user_data(version, crate_source())
+}
+
+/// The health session with an explicit user data source.
+fn session_with_health_and_user_data(
+    version: u32,
+    user_data: moni_core::content::SharedContent,
+) -> RuntimeSession {
+    let mut session = RuntimeSession::new(
+        Engine::new(),
+        Profile::named("minimal").expect("minimal"),
+        crate_source(),
+        user_data,
+    );
     session
         .host_mut()
         .register_plugin(Box::new(HealthPlugin { version }), &[])
@@ -92,13 +116,23 @@ fn session_with_health(version: u32) -> RuntimeSession {
     session
 }
 
-/// Editor-profile session with the simulation plugin registered but not
-/// started, mirroring the composition root: play mode starts it on demand.
+/// Editor-profile session with the scripting and simulation plugins
+/// registered but not started, mirroring the composition root: play mode
+/// starts them on demand (the real QuickJS provider, as in the product).
 fn session_for_play() -> RuntimeSession {
     let mut session = RuntimeSession::new(
         Engine::new(),
         Profile::named("editor").expect("editor profile"),
+        crate_source(),
+        crate_source(),
     );
+    session
+        .host_mut()
+        .register_plugin(
+            Box::new(moni_script::plugin::ScriptingPlugin::new()),
+            &["script.execute".to_string()],
+        )
+        .expect("scripting registers");
     session
         .host_mut()
         .register_plugin(
@@ -146,9 +180,20 @@ fn seed_scene(label: &str, scene_name: &str, with_component: bool) -> String {
     );
     world.next_entity_id = 2;
     let session = session_with_health(HEALTH_VERSION);
-    scene::save_scene_with_registry(&world, scene_name, &path, session.engine().registry())
-        .expect("seed scene saves");
+    save_scene(&session, &world, scene_name, &path);
     path.to_str().expect("utf8 path").to_string()
+}
+
+/// Saves `world` as a scene through the session's user data source.
+fn save_scene(session: &RuntimeSession, world: &World, name: &str, path: &Path) {
+    scene::save_scene_with_registry_to(
+        session.user_data().as_ref(),
+        world,
+        name,
+        path.to_str().expect("utf8 path"),
+        session.engine().registry(),
+    )
+    .expect("scene saves");
 }
 
 /// The big loop: create, rename, transform, attach a dynamic component,
@@ -206,10 +251,9 @@ fn document_edit_undo_redo_save_round_trip_with_dynamic_components() {
     assert_eq!(document.undo().expect("undo"), Some("set_transform"));
     assert_eq!(document.redo_depth(), 2);
     assert!(
-        document.session().world().entities[&created]
+        !document.session().world().entities[&created]
             .extensions
-            .get(COMPONENT)
-            .is_none(),
+            .contains_key(COMPONENT),
         "the attach undo removes the component"
     );
     assert_eq!(document.redo().expect("redo"), Some("set_transform"));
@@ -331,13 +375,7 @@ fn document_edits_match_the_ndjson_path_byte_for_byte() {
         .save_as(document_out.to_str().expect("utf8 path"))
         .expect("document save");
     let cli_out = temp_scene_path("equiv-cli");
-    scene::save_scene_with_registry(
-        cli.world(),
-        "document-equiv",
-        &cli_out,
-        cli.engine().registry(),
-    )
-    .expect("ndjson save");
+    save_scene(&cli, cli.world(), "document-equiv", &cli_out);
 
     let document_bytes = fs::read_to_string(&document_out).expect("document file readable");
     let cli_bytes = fs::read_to_string(&cli_out).expect("cli file readable");
@@ -395,34 +433,41 @@ fn stale_expected_revision_is_rejected_without_side_effects() {
     let _ = fs::remove_file(&scene_path);
 }
 
-/// A failed save (target parent directory missing) leaves the previous file
-/// intact, keeps the document dirty, and keeps the old path; saving to the
-/// valid path still works afterwards.
+/// A failed save (the user data source refuses writes, the way a shipped
+/// game's read-only content root does) leaves the previous file intact, keeps
+/// the document dirty, and keeps the old path; a session with a writable
+/// source saves the same document afterwards.
 #[test]
 fn failed_save_leaves_the_previous_file_and_dirty_state_untouched() {
     let scene_path = seed_scene("save-failure", "document-save", false);
-    let mut document =
-        EditorDocument::new(session_with_health(HEALTH_VERSION), &scene_path).expect("open");
-    document
-        .rename_entity(document.session().revision(), 1, "first-save")
-        .expect("edit");
-    document.save().expect("the first save succeeds");
-    assert!(!document.is_dirty());
+    let read_only: moni_core::content::SharedContent = std::sync::Arc::new(
+        moni_core::content::DirectoryContentSource::new(
+            std::env::current_dir().expect("cwd"),
+            false,
+        )
+        .expect("open the crate directory read-only"),
+    );
+    let mut document = EditorDocument::new(
+        session_with_health_and_user_data(HEALTH_VERSION, read_only),
+        &scene_path,
+    )
+    .expect("open");
     let original = fs::read_to_string(&scene_path).expect("saved file readable");
 
     document
         .rename_entity(document.session().revision(), 1, "second-save")
         .expect("edit");
     assert!(document.is_dirty());
-    let missing_parent = PathBuf::from(format!(
-        "target/moni-missing-dir-{}/nested/document-save.mnsc",
-        std::process::id()
-    ));
     let error = document
-        .save_as(missing_parent.to_str().expect("utf8 path"))
-        .expect_err("the missing parent directory must fail the save");
+        .save_as("target/document-elsewhere.mnsc")
+        .expect_err("a read-only user data source must fail the save");
     assert!(
-        error.to_string().contains("could not"),
+        error.to_string().contains("could not replace"),
+        "the error explains the failure: {error}"
+    );
+    let error = document.save().expect_err("saving in place fails too");
+    assert!(
+        error.to_string().contains("could not replace"),
         "the error explains the failure: {error}"
     );
     assert_eq!(
@@ -439,10 +484,26 @@ fn failed_save_leaves_the_previous_file_and_dirty_state_untouched() {
         scene_path.as_str(),
         "a failed save_as keeps the old path"
     );
-    assert!(!missing_parent.exists(), "no partial output is written");
+    assert!(
+        !PathBuf::from("target/document-elsewhere.mnsc").exists(),
+        "no partial output is written"
+    );
 
-    document.save().expect("save to the original path");
+    // The same edit saves through a writable source.
+    let mut document =
+        EditorDocument::new(session_with_health(HEALTH_VERSION), &scene_path).expect("open");
+    document
+        .rename_entity(document.session().revision(), 1, "second-save")
+        .expect("edit");
+    // Saving into a directory that does not exist yet creates it.
+    document
+        .save_as("target/document-new-dir/nested/document-save.mnsc")
+        .expect("save creates missing directories");
     assert!(!document.is_dirty());
+    assert_eq!(
+        document.scene_path(),
+        "target/document-new-dir/nested/document-save.mnsc"
+    );
     let _ = fs::remove_file(&scene_path);
 }
 
@@ -479,13 +540,7 @@ fn unregistered_and_future_version_component_data_survive_document_edits() {
         scene::COMPONENT_VERSIONS_KEY.to_string(),
         json!({ COMPONENT: 9, "vendor.custom": 3 }),
     );
-    scene::save_scene_with_registry(
-        &world,
-        "document-retention",
-        &path,
-        session.engine().registry(),
-    )
-    .expect("seed scene saves");
+    save_scene(&session, &world, "document-retention", &path);
     let scene_path = path.to_str().expect("utf8 path").to_string();
     let original = fs::read_to_string(&path).expect("seed file readable");
 

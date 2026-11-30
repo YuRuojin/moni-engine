@@ -17,6 +17,14 @@ pub struct OverlayCache {
     signature: Option<OverlaySignature>,
 }
 
+/// GPU sampling inputs to the performance overlay: the bounded recent-sample
+/// window and the panel switch, tracked together in the signature.
+#[derive(Clone, Copy)]
+pub struct GpuOverlayInput<'a> {
+    pub samples: &'a [(f32, f32)],
+    pub enabled: bool,
+}
+
 impl OverlayCache {
     /// Returns freshly built quads when the overlay inputs changed since the
     /// previous build, or `None` when the previously installed quads remain
@@ -27,7 +35,7 @@ impl OverlayCache {
         scene_path: &str,
         preparation_ms: f64,
         frame_ms: f64,
-        gpu_samples: &[(f32, f32)],
+        gpu: GpuOverlayInput,
         loaded_vertices: usize,
     ) -> Option<Vec<OverlayQuad>> {
         let signature = OverlaySignature::capture(
@@ -35,7 +43,7 @@ impl OverlayCache {
             scene_path,
             preparation_ms,
             frame_ms,
-            gpu_samples,
+            gpu,
             loaded_vertices,
         );
         if self.signature.as_ref() == Some(&signature) {
@@ -47,7 +55,7 @@ impl OverlayCache {
             scene_path,
             preparation_ms,
             frame_ms,
-            gpu_samples,
+            gpu,
             loaded_vertices,
         ))
     }
@@ -66,6 +74,7 @@ struct OverlaySignature {
     frame_decis_ms: i64,
     gpu_main_decis_ms: i64,
     gpu_shadow_decis_ms: i64,
+    gpu_sampling_enabled: bool,
     loaded_vertices: usize,
 }
 
@@ -75,10 +84,10 @@ impl OverlaySignature {
         scene_path: &str,
         preparation_ms: f64,
         frame_ms: f64,
-        gpu_samples: &[(f32, f32)],
+        gpu: GpuOverlayInput,
         loaded_vertices: usize,
     ) -> Self {
-        let gpu = gpu_samples.last().copied().unwrap_or((0.0, 0.0));
+        let gpu_sample = gpu.samples.last().copied().unwrap_or((0.0, 0.0));
         Self {
             viewport: (world.viewport.width, world.viewport.height),
             scene_path: scene_path.to_string(),
@@ -86,8 +95,9 @@ impl OverlaySignature {
             light_count: world.lights.len(),
             preparation_decis_ms: quantize_ms(preparation_ms),
             frame_decis_ms: quantize_ms(frame_ms),
-            gpu_main_decis_ms: quantize_ms(f64::from(gpu.1)),
-            gpu_shadow_decis_ms: quantize_ms(f64::from(gpu.0)),
+            gpu_main_decis_ms: quantize_ms(f64::from(gpu_sample.1)),
+            gpu_shadow_decis_ms: quantize_ms(f64::from(gpu_sample.0)),
+            gpu_sampling_enabled: gpu.enabled,
             loaded_vertices,
         }
     }
@@ -140,7 +150,7 @@ pub fn build_overlay(
     scene_path: &str,
     preparation_ms: f64,
     frame_ms: f64,
-    gpu_samples: &[(f32, f32)],
+    gpu: GpuOverlayInput,
     loaded_vertices: usize,
 ) -> Vec<OverlayQuad> {
     let mut quads = Vec::new();
@@ -201,15 +211,16 @@ pub fn build_overlay(
         );
     }
 
-    let gpu = gpu_samples.last().copied().unwrap_or((0.0, 0.0));
+    let gpu_sample = gpu.samples.last().copied().unwrap_or((0.0, 0.0));
+    let sampling = if gpu.enabled { "ON" } else { "OFF" };
     let right = [
         "PERFORMANCE".to_string(),
         format!("CPU PREP {:.1} MS", display_ms(preparation_ms)),
         format!("CPU FRAME {:.1} MS", display_ms(frame_ms)),
-        format!("GPU MAIN {:.1} MS", display_ms(f64::from(gpu.1))),
-        format!("GPU SHADOW {:.1} MS", display_ms(f64::from(gpu.0))),
+        format!("GPU MAIN {:.1} MS", display_ms(f64::from(gpu_sample.1))),
+        format!("GPU SHADOW {:.1} MS", display_ms(f64::from(gpu_sample.0))),
         format!("FBX VERTICES {loaded_vertices}"),
-        "GPU SAMPLES EVERY 30 FRAMES".to_string(),
+        format!("GPU SAMPLING {sampling} - PRESS G"),
     ];
     for (index, line) in right.iter().enumerate() {
         text(
@@ -351,15 +362,19 @@ mod tests {
     fn overlay_cache_rebuilds_only_on_signature_change() {
         let mut world = named_world("cube");
         let mut cache = OverlayCache::default();
+        let gpu =
+            |samples: &'static [(f32, f32)], enabled: bool| GpuOverlayInput { samples, enabled };
+        const EMPTY: &[(f32, f32)] = &[];
+        const SAMPLE: &[(f32, f32)] = &[(3.25, 4.5)];
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.0, 2.0, &[], 100)
+                .quads(&world, "scene.mnsc", 1.0, 2.0, gpu(EMPTY, false), 100)
                 .is_some()
         );
 
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.0, 2.0, &[], 100)
+                .quads(&world, "scene.mnsc", 1.0, 2.0, gpu(EMPTY, false), 100)
                 .is_none(),
             "unchanged inputs keep the built quads"
         );
@@ -367,14 +382,14 @@ mod tests {
         // Sub-0.1 ms timing jitter does not force a rebuild.
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.04, 2.04, &[], 100)
+                .quads(&world, "scene.mnsc", 1.04, 2.04, gpu(EMPTY, false), 100)
                 .is_none()
         );
 
         // Crossing a 0.1 ms bucket rebuilds.
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.11, 2.0, &[], 100)
+                .quads(&world, "scene.mnsc", 1.11, 2.0, gpu(EMPTY, false), 100)
                 .is_some()
         );
 
@@ -382,20 +397,27 @@ mod tests {
         world.entities.get_mut(&1).unwrap().name = "renamed".to_string();
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.11, 2.0, &[], 100)
+                .quads(&world, "scene.mnsc", 1.11, 2.0, gpu(EMPTY, false), 100)
                 .is_some()
         );
 
         // A new GPU sample rebuilds once, then stays cached.
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.11, 2.0, &[(3.25, 4.5)], 100)
+                .quads(&world, "scene.mnsc", 1.11, 2.0, gpu(SAMPLE, false), 100)
                 .is_some()
         );
         assert!(
             cache
-                .quads(&world, "scene.mnsc", 1.11, 2.0, &[(3.25, 4.5)], 100)
+                .quads(&world, "scene.mnsc", 1.11, 2.0, gpu(SAMPLE, false), 100)
                 .is_none()
+        );
+
+        // Toggling the GPU sampling switch rebuilds the overlay line.
+        assert!(
+            cache
+                .quads(&world, "scene.mnsc", 1.11, 2.0, gpu(SAMPLE, true), 100)
+                .is_some()
         );
     }
 }

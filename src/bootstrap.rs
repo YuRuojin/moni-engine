@@ -5,68 +5,210 @@
 
 use std::sync::Arc;
 
+use anyhow::Context;
 use winit::window::Window;
 
 use moni_core::engine::Engine;
 use moni_core::host::{Plugin, PluginError, PluginHandle, PluginHost, SystemStage};
 use moni_core::plugins::SimulationPlugin;
-use moni_core::profile::{Profile, Target};
+use moni_core::profile::{
+    ModuleDescriptor, ModuleDomain, PluginDependency, PluginManifest, PluginRegistrySource,
+    Profile, Target,
+};
 use moni_core::session::RuntimeSession;
 use moni_render::plugin::RenderPlugin;
-use moni_script::QuickJsScriptRuntime;
+use moni_script::plugin::ScriptingPlugin;
 
-/// Builds the agent/CLI control session: QuickJS plus the `serve` profile.
-/// Registration runs first, then the scene-free startup path: start the
-/// simulation plugin and run the Startup stage, so capabilities reflect the
-/// real running session. This is the same plugin lifecycle the windowed
-/// client and editor run through.
-pub fn serve_session() -> anyhow::Result<RuntimeSession> {
-    let mut engine = Engine::new();
-    engine.set_script_runtime(Box::new(QuickJsScriptRuntime::new()));
-    let profile = Profile::named("serve")?;
-    let mut session = RuntimeSession::new(engine, profile.clone());
-    register_profile(&profile, session.host_mut(), None)?;
-    // The serve profile exists to drive ticks; older profiles could patch
-    // simulation out, in which case the session falls back to engine ticks.
-    if session
-        .host_mut()
-        .has_plugin(moni_core::host::CORE_SIMULATION)
-    {
-        session
-            .host_mut()
-            .start_plugin(moni_core::host::CORE_SIMULATION)?;
-        session.host_mut().run_stage(SystemStage::Startup)?;
+/// The static plugin-manifest table: the composition root's single registry
+/// built from the manifests each plugin crate declares. Adding a plugin
+/// means adding its manifest here and a factory arm below — core stays
+/// plugin-agnostic.
+pub fn plugin_manifests() -> &'static [PluginManifest] {
+    static MANIFESTS: std::sync::OnceLock<Vec<PluginManifest>> = std::sync::OnceLock::new();
+    MANIFESTS.get_or_init(|| {
+        vec![
+            PluginManifest {
+                id: "core.scripting".into(),
+                version: "0.1.0".into(),
+                api_version: moni_core::profile::PLUGIN_API_VERSION,
+                dependencies: vec![],
+                conflicts: vec![],
+                permissions: vec!["script.execute".into()],
+                resources: vec!["quickjs".into()],
+                modules: vec![runtime_module(ModuleDomain::Runtime)],
+            },
+            PluginManifest {
+                id: "core.simulation".into(),
+                version: "0.1.0".into(),
+                api_version: moni_core::profile::PLUGIN_API_VERSION,
+                dependencies: vec![PluginDependency {
+                    id: "core.scripting".into(),
+                    version: "^0.1.0".into(),
+                    optional: false,
+                }],
+                conflicts: vec![],
+                permissions: vec!["script.execute".into()],
+                resources: vec!["quickjs".into()],
+                modules: vec![runtime_module(ModuleDomain::Runtime)],
+            },
+            PluginManifest {
+                id: "core.render".into(),
+                version: "0.1.0".into(),
+                api_version: moni_core::profile::PLUGIN_API_VERSION,
+                dependencies: vec![PluginDependency {
+                    id: "core.fbx".into(),
+                    version: "^0.1.0".into(),
+                    optional: true,
+                }],
+                conflicts: vec![],
+                permissions: vec!["gpu.create".into()],
+                resources: vec!["wgpu".into()],
+                modules: vec![
+                    runtime_module(ModuleDomain::Runtime),
+                    runtime_module(ModuleDomain::Editor),
+                ],
+            },
+            PluginManifest {
+                id: "core.fbx".into(),
+                version: "0.1.0".into(),
+                api_version: moni_core::profile::PLUGIN_API_VERSION,
+                dependencies: vec![],
+                conflicts: vec![],
+                permissions: vec!["asset.read.workspace".into()],
+                resources: vec!["fbx".into()],
+                modules: vec![
+                    runtime_module(ModuleDomain::Runtime),
+                    runtime_module(ModuleDomain::Editor),
+                    runtime_module(ModuleDomain::Build),
+                    runtime_module(ModuleDomain::Developer),
+                    runtime_module(ModuleDomain::Test),
+                ],
+            },
+            PluginManifest {
+                id: "core.editor".into(),
+                version: "0.1.0".into(),
+                api_version: moni_core::profile::PLUGIN_API_VERSION,
+                dependencies: vec![PluginDependency {
+                    id: "core.render".into(),
+                    version: "^0.1.0".into(),
+                    optional: false,
+                }],
+                conflicts: vec![],
+                permissions: vec!["editor.view".into()],
+                resources: vec!["scene-editor".into()],
+                modules: vec![runtime_module(ModuleDomain::Editor)],
+            },
+        ]
+    })
+}
+
+/// The resolver's manifest source over the static table.
+pub fn plugin_registry() -> PluginRegistrySource {
+    PluginRegistrySource::new(plugin_manifests())
+}
+
+/// The development workspace: one directory that serves as both the content
+/// source (scenes, scripts, assets) and the user data source (saves,
+/// snapshots) of a session. The CLI resolves it once — the directory it was
+/// started in, or a project root given explicitly — and hands it to every
+/// command, so nothing inside the engine reads the process working directory.
+#[derive(Clone)]
+pub struct Workspace {
+    content: moni_core::content::SharedContent,
+    user_data: moni_core::content::SharedContent,
+}
+
+impl Workspace {
+    /// A workspace over `root`, which must be an existing directory.
+    pub fn at(root: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
+        let source: moni_core::content::SharedContent = std::sync::Arc::new(
+            moni_core::content::DirectoryContentSource::new(root.as_ref(), true)?,
+        );
+        Ok(Self {
+            user_data: source.clone(),
+            content: source,
+        })
     }
+
+    /// A workspace over the directory the process was started in.
+    pub fn current() -> anyhow::Result<Self> {
+        let root = std::env::current_dir().context("could not resolve the workspace directory")?;
+        Self::at(root)
+    }
+
+    pub fn content(&self) -> &moni_core::content::SharedContent {
+        &self.content
+    }
+
+    pub fn user_data(&self) -> &moni_core::content::SharedContent {
+        &self.user_data
+    }
+
+    /// The workspace root on disk.
+    pub fn root(&self) -> anyhow::Result<std::path::PathBuf> {
+        self.content
+            .physical_path("")
+            .context("could not resolve the workspace root")
+    }
+}
+
+fn runtime_module(domain: ModuleDomain) -> ModuleDescriptor {
+    ModuleDescriptor {
+        domain,
+        platforms: vec![],
+        architectures: vec![],
+        configurations: vec![],
+    }
+}
+
+/// Builds the agent/CLI control session: the scripting provider plus the
+/// `serve` profile. Registration runs first, then the scene-free startup
+/// path: start the simulation plugin and run the Startup stage, so
+/// capabilities reflect the real running session. This is the same plugin
+/// lifecycle the windowed client and editor run through.
+pub fn serve_session(workspace: &Workspace) -> anyhow::Result<RuntimeSession> {
+    let engine = Engine::new();
+    let profile = Profile::named("serve")?;
+    let mut session = RuntimeSession::new(
+        engine,
+        profile.clone(),
+        workspace.content().clone(),
+        workspace.user_data().clone(),
+    );
+    register_profile(&profile, session.host_mut(), None, workspace.content())?;
+    start_scripting_then_simulation(&mut session)?;
+    session.host_mut().run_stage(SystemStage::Startup)?;
     Ok(session)
 }
 
 /// Builds the MCP-server session: the same composition as
-/// [`serve_session`] (Engine + QuickJS + the `serve` profile, simulation
-/// started so ticks run through the plugin host), plus an optional initial
-/// scene loaded through `RuntimeSession::load_scene` before the simulation
-/// starts, mirroring the windowed client's composition order. The session
-/// lives for the whole MCP server lifetime; tools operate on it
-/// sequentially from the dedicated engine thread.
-pub fn mcp_session(scene_path: Option<&str>) -> anyhow::Result<RuntimeSession> {
-    let mut engine = Engine::new();
-    engine.set_script_runtime(Box::new(QuickJsScriptRuntime::new()));
-    let profile = Profile::named("serve")?;
-    let mut session = RuntimeSession::new(engine, profile.clone());
-    register_profile(&profile, session.host_mut(), None)?;
+/// [`serve_session`] (scripting provider started, simulation started so ticks
+/// run through the plugin host) around the caller's profile — `serve` for the
+/// plain control plane, or a game project's own profile for
+/// `moni mcp --project` — plus an optional initial scene loaded through
+/// `RuntimeSession::load_scene` before the simulation starts, mirroring the
+/// windowed client's composition order. The session lives for the whole MCP
+/// server lifetime; tools operate on it sequentially from the dedicated
+/// engine thread.
+pub fn mcp_session(
+    profile: &Profile,
+    scene_path: Option<&str>,
+    workspace: &Workspace,
+) -> anyhow::Result<RuntimeSession> {
+    let engine = Engine::new();
+    let mut session = RuntimeSession::new(
+        engine,
+        profile.clone(),
+        workspace.content().clone(),
+        workspace.user_data().clone(),
+    );
+    register_profile(profile, session.host_mut(), None, workspace.content())?;
     // Load the scene before starting simulation so script startup and the
     // Startup stage observe the loaded world, like the windowed client.
     if let Some(scene_path) = scene_path {
         session.load_scene(scene_path)?;
     }
-    if session
-        .host_mut()
-        .has_plugin(moni_core::host::CORE_SIMULATION)
-    {
-        session
-            .host_mut()
-            .start_plugin(moni_core::host::CORE_SIMULATION)?;
-        session.host_mut().run_stage(SystemStage::Startup)?;
-    }
+    start_scripting_then_simulation(&mut session)?;
     Ok(session)
 }
 
@@ -76,30 +218,57 @@ pub fn mcp_session(scene_path: Option<&str>) -> anyhow::Result<RuntimeSession> {
 /// effective registry, start the simulation plugin, then run the Startup
 /// stage. The render plugin is started later once a window exists.
 ///
-/// `scene_path` is workspace-relative as required by
+/// `scene_path` is content-relative as required by
 /// `RuntimeSession::load_scene`; `None` builds an empty world.
 pub fn client_session(
     scene_path: Option<&str>,
     profile: Profile,
     hot_reload: bool,
+    workspace: &Workspace,
 ) -> anyhow::Result<RuntimeSession> {
     // Forward the hot-reload flag through an ordered profile patch. A config
     // patch enables its plugin, so only add it when core.render is actually
     // in the effective tree.
-    let profile = if hot_reload && profile.resolve(&Target::current())?.contains("core.render") {
+    let profile = if hot_reload
+        && profile
+            .resolve(&Target::current(), &plugin_registry())?
+            .contains("core.render")
+    {
         profile.with_config("core.render", serde_json::json!({ "hotReload": true }))
     } else {
         profile
     };
-    let mut engine = Engine::new();
-    engine.set_script_runtime(Box::new(QuickJsScriptRuntime::new()));
-    let mut session = RuntimeSession::new(engine, profile.clone());
-    register_profile(&profile, session.host_mut(), None)?;
+    let engine = Engine::new();
+    let mut session = RuntimeSession::new(
+        engine,
+        profile.clone(),
+        workspace.content().clone(),
+        workspace.user_data().clone(),
+    );
+    register_profile(&profile, session.host_mut(), None, workspace.content())?;
     if let Some(scene_path) = scene_path {
         session.load_scene(scene_path)?;
     }
     // Start simulation if the profile provides it; render deliberately stays
     // unstarted until the windowed frontend attaches a surface.
+    start_scripting_then_simulation(&mut session)?;
+    session.host_mut().run_stage(SystemStage::Startup)?;
+    Ok(session)
+}
+
+/// Starts the scripting provider before simulation whenever both are
+/// registered: simulation consumes the scripting service in its start phase,
+/// so the provider must run first. A profile that patches simulation out
+/// keeps scripting as a pure provider.
+fn start_scripting_then_simulation(session: &mut RuntimeSession) -> anyhow::Result<()> {
+    if session
+        .host_mut()
+        .has_plugin(moni_core::host::CORE_SCRIPTING)
+    {
+        session
+            .host_mut()
+            .start_plugin(moni_core::host::CORE_SCRIPTING)?;
+    }
     if session
         .host_mut()
         .has_plugin(moni_core::host::CORE_SIMULATION)
@@ -108,19 +277,27 @@ pub fn client_session(
             .host_mut()
             .start_plugin(moni_core::host::CORE_SIMULATION)?;
     }
-    session.host_mut().run_stage(SystemStage::Startup)?;
-    Ok(session)
+    Ok(())
 }
 
 /// Builds a headless inspection session: register the (typically empty)
 /// profile, load the scene into the validated session world, and start
 /// nothing. Forbidden runtime providers therefore stay registered-only at
 /// most, and `has_plugin` checks in the caller keep their meaning.
-pub fn headless_session(profile_name: &str, scene_path: &str) -> anyhow::Result<RuntimeSession> {
+pub fn headless_session(
+    profile_name: &str,
+    scene_path: &str,
+    workspace: &Workspace,
+) -> anyhow::Result<RuntimeSession> {
     let profile = Profile::named(profile_name)?;
     let engine = Engine::new();
-    let mut session = RuntimeSession::new(engine, profile.clone());
-    register_profile(&profile, session.host_mut(), None)?;
+    let mut session = RuntimeSession::new(
+        engine,
+        profile.clone(),
+        workspace.content().clone(),
+        workspace.user_data().clone(),
+    );
+    register_profile(&profile, session.host_mut(), None, workspace.content())?;
     session.load_scene(scene_path)?;
     Ok(session)
 }
@@ -131,6 +308,7 @@ pub fn headless_session(profile_name: &str, scene_path: &str) -> anyhow::Result<
 /// providers (core.fbx, core.editor) contribute only permissions. If a window
 /// is supplied it is attached to the render plugin via `set_window`; without
 /// one the render plugin registers headlessly and fails only when started.
+/// `content` is the source the render plugin loads mesh assets from.
 ///
 /// On any failure the host is restored to its pre-call state: constructed
 /// handles are disposed in reverse order and capability grants are revoked,
@@ -139,8 +317,9 @@ pub fn register_profile(
     profile: &Profile,
     host: &mut PluginHost,
     window: Option<Arc<Window>>,
+    content: &moni_core::content::SharedContent,
 ) -> anyhow::Result<Vec<PluginHandle>> {
-    let effective = profile.resolve(&Target::current())?;
+    let effective = profile.resolve(&Target::current(), &plugin_registry())?;
     // Capability providers such as core.fbx contribute permissions without a
     // plugin instance. Grant them first so dependent plugins can start, and
     // revoke them again if any later step fails.
@@ -159,6 +338,16 @@ pub fn register_profile(
     let mut construction = Ok(());
     for plugin in effective.plugins() {
         match plugin.id() {
+            "core.scripting" => {
+                let mut instance = Box::new(ScriptingPlugin::new()) as Box<dyn Plugin>;
+                if let Some(config) = effective.config_for("core.scripting")
+                    && let Err(error) = instance.configure(config)
+                {
+                    construction = Err(error);
+                    break;
+                }
+                pending.push((plugin.permissions().to_vec(), instance));
+            }
             "core.simulation" => {
                 let mut instance = Box::new(SimulationPlugin::new()) as Box<dyn Plugin>;
                 if let Some(config) = effective.config_for("core.simulation")
@@ -170,7 +359,12 @@ pub fn register_profile(
                 pending.push((plugin.permissions().to_vec(), instance));
             }
             "core.render" => {
-                let mut instance = RenderPlugin::new(false, effective.contains("core.fbx"), false);
+                let mut instance = RenderPlugin::new(
+                    false,
+                    effective.contains("core.fbx"),
+                    false,
+                    content.clone(),
+                );
                 if let Some(window) = &window {
                     instance.set_window(Arc::clone(window));
                 }
@@ -258,9 +452,13 @@ pub fn instantiate(
     window: Option<Arc<Window>>,
     collect_gpu_timestamps: bool,
     hot_reload: bool,
+    content: &moni_core::content::SharedContent,
 ) -> anyhow::Result<Vec<PluginHandle>> {
     let mut profile = profile.clone();
-    if profile.resolve(&Target::current())?.contains("core.render") {
+    if profile
+        .resolve(&Target::current(), &plugin_registry())?
+        .contains("core.render")
+    {
         profile = profile.with_config(
             "core.render",
             serde_json::json!({
@@ -269,7 +467,7 @@ pub fn instantiate(
             }),
         );
     }
-    let handles = register_profile(&profile, host, window)?;
+    let handles = register_profile(&profile, host, window, content)?;
     if let Err(error) = start_all(&handles, host) {
         for handle in handles.into_iter().rev() {
             let _ = handle.dispose(host);
@@ -285,12 +483,32 @@ mod tests {
     use moni_core::engine::Engine;
     use serde_json::json;
 
+    /// A directory source over the workspace root (the test binary's
+    /// working directory).
+    fn content() -> moni_core::content::SharedContent {
+        std::sync::Arc::new(
+            moni_core::content::DirectoryContentSource::new(
+                std::env::current_dir().expect("cwd"),
+                true,
+            )
+            .expect("open the workspace root"),
+        )
+    }
+
+    /// `instantiate` without a window, timestamps, or hot reload.
+    fn instantiate_plain(
+        profile: &Profile,
+        host: &mut PluginHost,
+    ) -> anyhow::Result<Vec<PluginHandle>> {
+        instantiate(profile, host, None, false, false, &content())
+    }
+
     #[test]
     fn headless_default_instantiate_fails_and_leaves_host_clean() {
         let mut host = PluginHost::new(Engine::new());
         let profile = Profile::named("default").expect("default profile");
-        let error = instantiate(&profile, &mut host, None, false, false)
-            .expect_err("core.render requires a window");
+        let error =
+            instantiate_plain(&profile, &mut host).expect_err("core.render requires a window");
         assert!(error.to_string().contains("requires a window"));
         assert!(!host.has_plugin("core.simulation"));
         assert!(!host.has_plugin("core.render"));
@@ -302,28 +520,31 @@ mod tests {
         let profile = Profile::named("default")
             .expect("default profile")
             .with_patch("core.render", false);
-        let handles = instantiate(&profile, &mut host, None, false, false)
-            .expect("simulation-only instantiate");
-        assert_eq!(handles.len(), 1);
+        let handles =
+            instantiate_plain(&profile, &mut host).expect("scripting-plus-simulation instantiate");
+        assert_eq!(
+            handles.len(),
+            2,
+            "core.scripting and core.simulation register"
+        );
+        assert!(host.has_plugin("core.scripting"));
         assert!(host.has_plugin("core.simulation"));
         assert!(!host.has_plugin("core.render"));
-        for handle in handles {
-            handle
-                .dispose(&mut host)
-                .expect("dispose simulation plugin");
+        // Dependents first: disposing the scripting provider cascades to the
+        // simulation plugin that consumes its service.
+        for handle in handles.into_iter().rev() {
+            handle.dispose(&mut host).expect("dispose plugin");
         }
         assert!(!host.has_plugin("core.simulation"));
+        assert!(!host.has_plugin("core.scripting"));
     }
 
     #[test]
     fn minimal_profile_instantiates_nothing() {
         let mut host = PluginHost::new(Engine::new());
-        let handles = instantiate(
+        let handles = instantiate_plain(
             &Profile::named("minimal").expect("minimal profile"),
             &mut host,
-            None,
-            false,
-            false,
         )
         .expect("minimal instantiate");
         assert!(handles.is_empty());
@@ -338,19 +559,21 @@ mod tests {
             .with_patch("core.render", false)
             .with_config("core.simulation", json!({ "tickRate": 100 }))
             .with_config("core.simulation", json!({ "tickRate": 250 }));
-        instantiate(&profile, &mut host, None, false, false).expect("configured instantiate");
+        instantiate_plain(&profile, &mut host).expect("configured instantiate");
         assert_eq!(host.world().tick_rate, 250);
     }
 
     #[test]
     fn patch_config_can_enable_a_plugin() {
         let mut host = PluginHost::new(Engine::new());
+        // core.simulation requires core.scripting, so enabling simulation on
+        // the empty minimal profile needs the scripting provider enabled too.
         let profile = Profile::named("minimal")
             .expect("minimal profile")
+            .with_patch("core.scripting", true)
             .with_config("core.simulation", json!({ "tickRate": 30 }));
-        let handles = instantiate(&profile, &mut host, None, false, false)
-            .expect("config-enabled instantiate");
-        assert_eq!(handles.len(), 1);
+        let handles = instantiate_plain(&profile, &mut host).expect("config-enabled instantiate");
+        assert_eq!(handles.len(), 2);
         assert_eq!(host.world().tick_rate, 30);
     }
 
@@ -361,16 +584,16 @@ mod tests {
             .expect("default profile")
             .with_patch("core.render", false)
             .with_config("core.simulation", json!({ "bogus": 1 }));
-        let error = instantiate(&profile, &mut host, None, false, false)
-            .expect_err("unknown config field must fail");
+        let error =
+            instantiate_plain(&profile, &mut host).expect_err("unknown config field must fail");
         assert!(error.to_string().contains("unknown field"));
 
         let mut host = PluginHost::new(Engine::new());
         let profile = Profile::named("default")
             .expect("default profile")
             .with_config("core.fbx", json!({ "anything": true }));
-        let error = instantiate(&profile, &mut host, None, false, false)
-            .expect_err("capability plugin config must fail");
+        let error =
+            instantiate_plain(&profile, &mut host).expect_err("capability plugin config must fail");
         assert!(error.to_string().contains("no runtime instance"));
     }
 
@@ -380,8 +603,14 @@ mod tests {
         let profile = Profile::named("default")
             .expect("default profile")
             .with_patch("core.render", false);
-        let handles = register_profile(&profile, &mut host, None).expect("register profile");
-        assert_eq!(handles.len(), 1);
+        let handles =
+            register_profile(&profile, &mut host, None, &content()).expect("register profile");
+        assert_eq!(
+            handles.len(),
+            2,
+            "core.scripting and core.simulation register"
+        );
+        assert!(host.has_plugin("core.scripting"));
         assert!(host.has_plugin("core.simulation"));
         assert!(
             !host.is_started("core.simulation"),
@@ -393,8 +622,12 @@ mod tests {
             .expect("empty stage");
         assert_eq!(host.world().tick, 0);
         start_all(&handles, &mut host).expect("start all");
+        assert!(host.is_started("core.scripting"));
         assert!(host.is_started("core.simulation"));
-        host.run_stage(SystemStage::FixedUpdate).expect("ticking");
+        host.run_stage(SystemStage::FixedUpdate)
+            .expect("fixed update");
+        host.run_stage(SystemStage::LateUpdate)
+            .expect("late update closes the tick");
         assert_eq!(host.world().tick, 1);
     }
 
@@ -408,8 +641,13 @@ mod tests {
         // Dependency order starts it first, so the error propagates before
         // core.simulation is reached and nothing is unregistered: callers
         // that need all-or-nothing semantics use instantiate.
-        let handles = register_profile(&profile, &mut host, None).expect("register profile");
-        assert_eq!(handles.len(), 2);
+        let handles =
+            register_profile(&profile, &mut host, None, &content()).expect("register profile");
+        assert_eq!(
+            handles.len(),
+            3,
+            "render, scripting, and simulation register"
+        );
         let error = start_all(&handles, &mut host).expect_err("render start needs a window");
         assert!(error.to_string().contains("requires a window"));
         assert!(host.has_plugin("core.simulation"));

@@ -9,20 +9,20 @@
 每个 `SystemDescriptor` 声明：
 
 - `id` 与 `plugin_id`
-- `stage`：`startup`、`fixed_update`、`render`、`shutdown`
+- `stage`：`startup`、`fixed_update`、`late_update`、`render`、`shutdown`
 - `affinity`：`Logic` 或 `Render`
 - `after`：允许同阶段或跨阶段的系统依赖
 - `access`：对 `World`、`Scripts`、`Gpu`、`Assets` 的 `Read` 或 `Write`
 
 依赖必须存在且无环。同一资源的读写冲突必须有显式依赖顺序；依赖可以跨阶段，但当前阶段只执行属于该阶段的系统，不重复执行启动工作。
 
-访问声明在运行时由宿主强制检查：`PluginContext` 不再暴露整个 `&mut Engine`，`world()`、`world_mut()`、`run_ticks()` 和 `shutdown_scripts()` 分别要求对应的声明访问，未声明的访问直接返回 `PluginError`。`start`/`stop` 属于受信任的生命周期调用，拥有完整访问面。原生静态插件仍是受信任代码；权限与访问声明用于表达意图、审计和依赖检查，不是沙箱。
+访问声明在运行时由宿主强制检查：`PluginContext` 不再暴露整个 `&mut Engine`，`world()`、`world_mut()`、`advance_tick()` 和 `shutdown_scripts()` 分别要求对应的声明访问，未声明的访问直接返回 `PluginError`。`start`/`stop` 属于受信任的生命周期调用，拥有完整访问面。原生静态插件仍是受信任代码；权限与访问声明用于表达意图、审计和依赖检查，不是沙箱。
 
 ## 两相注册与回滚
 
 插件生命周期分为两相。注册相（`PluginHost::register_plugin`）：校验插件 ID → 授予权限 → 调用 `Plugin::register`。插件通过 `PluginRegistry` 贡献组件 schema、服务、控制命令和迁移器；这些贡献不依赖已加载的世界。宿主按插件记录每笔贡献，注册中途失败会撤销该插件已记录的全部贡献与权限，注册按插件全有或全无。注册后的插件贡献即刻生效（场景因此可以在启动前按有效注册表加载并校验），但其系统不参与调度，shutdown 也不会调用它的 `stop`。
 
-启动相（`PluginHost::start_plugin`）：校验并加入系统声明 → 对引擎做快照 → 以完整访问面调用 `Plugin::start`。启动失败时先调用 `stop` 清理，然后恢复快照：世界内容、事件流和 revision 回到启动前状态，启动期间提供的服务和注册的命令、注册相贡献的组件/服务/命令/迁移器一并移除，再撤销权限并移除系统声明。插件实例保留在宿主中等待注销；重试必须先注销再重新注册（重新运行 `register`）。
+启动相（`PluginHost::start_plugin`）：校验并加入系统声明 → 对引擎做快照 → 以完整访问面调用 `Plugin::start`。启动失败时先调用 `stop` 清理，然后恢复快照：世界内容、事件流和 revision 回到启动前状态；启动期间提供的服务、注册的命令和系统声明被移除，注册相贡献的组件/服务/命令/迁移器与已授予权限保留。插件实例保留在宿主中等待注销；重试必须先注销再重新注册（重新运行 `register`）。
 
 启动的逆操作 `PluginHost::stop_plugin` 仅作用于已启动插件：以完整访问面调用 `Plugin::stop`，从调度中移除该插件的系统并使调度缓存失效，再标记为未启动。注册相贡献（组件/服务/命令/迁移器）与已授予的权限全部保留，插件保持注册状态，可直接再次 `start_plugin`（其系统重新加入调度）。未知 ID 与未启动的插件分别以 `plugin_not_registered` / `plugin_not_started` 语义明确报错，宿主状态不被改动；"停止即恢复世界状态"的宿主路径（如编辑器播放模式）由调用方自行负责恢复世界。
 
@@ -50,7 +50,7 @@ capabilities 的 `commands` 一节由描述符生成：内置命令来自静态�
 
 单线程调度器按拓扑顺序执行系统；只有已启动插件拥有系统。校验与排序结果按阶段缓存，注册、启动或注销使缓存失效，热阶段不再每帧重新验证。`shutdown` 阶段反向执行，随后按插件注册的反序对已启动插件调用 `stop`——注册未启动的插件直接丢弃，不接收生命周期调用——最后清空贡献记录、服务、命令和插件注册表。`PluginHost::drop` 也执行同一关闭路径。
 
-`core.simulation` 在逻辑阶段调用固定逻辑帧，并在停止时清理 QuickJS 宿主；`core.render` 注册时无需窗口，窗口就绪后经 `set_window` 附加并在启动相创建/使用 GPU 资源，在停止时释放它们。客户端通过真实注销路径卸载模拟插件。
+`core.simulation` 在 `LateUpdate` 阶段推进逻辑帧计数器，并在 `Shutdown` 阶段与停止时清理 QuickJS 宿主；`core.render` 注册时无需窗口，窗口就绪后经 `set_window` 附加并在启动相创建/使用 GPU 资源，在停止时释放它们。客户端通过真实注销路径卸载模拟插件。
 
 ## 会话与控制面
 

@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
+use crate::content::SharedContent;
 use crate::engine::{Command, Engine, EngineError, EntityId, MAX_STEP_COUNT, World};
 use crate::host::{CORE_SIMULATION, PluginHost, SystemStage};
 use crate::profile::Profile;
@@ -18,20 +19,31 @@ use crate::scene::COMPONENT_VERSIONS_KEY;
 /// Replay responses for this many most recent request IDs.
 const REQUEST_CACHE_CAPACITY: usize = 256;
 
+/// Total serialized byte budget for cached replay responses; once it is
+/// exceeded the oldest entries are evicted first.
+pub const REQUEST_CACHE_BYTE_LIMIT: usize = 8 * 1024 * 1024;
+
 pub struct RuntimeSession {
     host: PluginHost,
     profile_name: String,
     request_cache: RequestCache,
+    /// Game content: the project tree in development, the content pack in a
+    /// shipped game. Scenes and scripts are read through it.
+    content: SharedContent,
+    /// Writable user data: snapshots, saved scenes, rendered files.
+    user_data: SharedContent,
 }
 
 struct RequestCache {
     entries: BTreeMap<String, CachedResponse>,
     order: VecDeque<String>,
+    bytes: usize,
 }
 
 struct CachedResponse {
     fingerprint: u64,
     response: Response,
+    bytes: usize,
 }
 
 impl RequestCache {
@@ -39,6 +51,7 @@ impl RequestCache {
         Self {
             entries: BTreeMap::new(),
             order: VecDeque::new(),
+            bytes: 0,
         }
     }
 
@@ -60,9 +73,7 @@ impl RequestCache {
         expected_revision: Option<u64>,
     ) -> Option<Result<Response, EngineError>> {
         let key = id.to_string();
-        let Some(cached) = self.entries.get(&key) else {
-            return None;
-        };
+        let cached = self.entries.get(&key)?;
         if cached.fingerprint == Self::fingerprint(command, args, expected_revision) {
             return Some(Ok(cached.response.clone()));
         }
@@ -84,37 +95,84 @@ impl RequestCache {
         if self.entries.contains_key(&key) {
             return;
         }
-        while self.order.len() >= REQUEST_CACHE_CAPACITY {
+        let bytes = serde_json::to_string(&response)
+            .map(|serialized| serialized.len())
+            .unwrap_or(0);
+        // A single oversized response would evict everything else and still
+        // blow the budget, so it is simply not cached.
+        if bytes > REQUEST_CACHE_BYTE_LIMIT {
+            return;
+        }
+        while self.order.len() >= REQUEST_CACHE_CAPACITY
+            || self.bytes + bytes > REQUEST_CACHE_BYTE_LIMIT
+        {
             let Some(evicted) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&evicted);
+            if let Some(cached) = self.entries.remove(&evicted) {
+                self.bytes -= cached.bytes;
+            }
         }
         self.order.push_back(key.clone());
+        self.bytes += bytes;
         self.entries.insert(
             key,
             CachedResponse {
                 fingerprint: Self::fingerprint(command, args, expected_revision),
                 response,
+                bytes,
             },
         );
     }
 }
 
 impl RuntimeSession {
-    /// Builds a session around a prepared engine. The composition root
-    /// installs concrete providers (script runtime, renderers) before or
-    /// after this call; the session itself stays implementation-agnostic.
-    pub fn new(engine: Engine, profile: Profile) -> Self {
+    /// Builds a session around a prepared engine and its two content roots.
+    /// `content` is where scenes and scripts are read; `user_data` is where
+    /// the control plane writes. The composition root owns both, so no
+    /// engine code resolves paths from the process working directory.
+    pub fn new(
+        engine: Engine,
+        profile: Profile,
+        content: SharedContent,
+        user_data: SharedContent,
+    ) -> Self {
         Self {
             host: PluginHost::new(engine),
             profile_name: profile.name.clone(),
             request_cache: RequestCache::new(),
+            content,
+            user_data,
         }
     }
 
     pub fn profile_name(&self) -> &str {
         &self.profile_name
+    }
+
+    pub fn content(&self) -> &SharedContent {
+        &self.content
+    }
+
+    pub fn user_data(&self) -> &SharedContent {
+        &self.user_data
+    }
+
+    /// Installs new content and user data roots (the editor opening another
+    /// project) and returns the previous pair so a caller can put it back
+    /// when the switch fails. Script hosts are released because every
+    /// source-relative identity changed.
+    pub fn replace_content_sources(
+        &mut self,
+        content: SharedContent,
+        user_data: SharedContent,
+    ) -> (SharedContent, SharedContent) {
+        let previous = (
+            std::mem::replace(&mut self.content, content),
+            std::mem::replace(&mut self.user_data, user_data),
+        );
+        self.host.clear_script_runtime();
+        previous
     }
 
     pub fn world(&self) -> &World {
@@ -166,13 +224,19 @@ impl RuntimeSession {
     /// components keep their scene versions (see
     /// `retain_component_versions`).
     pub fn load_scene(&mut self, scene_path: &str) -> Result<Value, EngineError> {
-        let path = crate::workspace_path(scene_path)
-            .map_err(|error| EngineError::new("invalid_path", error.to_string()))?;
-        let mut world = crate::scene::load_scene(&path)
+        // A path that escapes the content root is a path error, distinct
+        // from a scene that exists but fails to parse or validate.
+        if !crate::workspace::is_workspace_relative(scene_path) {
+            return Err(EngineError::new(
+                "invalid_path",
+                "scene paths must stay inside the content root",
+            ));
+        }
+        let mut world = crate::scene::load_scene_from(self.content.as_ref(), scene_path)
             .map_err(|error| EngineError::new("invalid_scene", error.to_string()))?;
         let report = {
             let engine = self.host.engine();
-            validate_scene_components(engine, &mut world)?
+            validate_world_components(engine, &mut world, UnknownComponentPolicy::Retain)?
         };
         let entities = world.entities.len();
         self.host.engine_mut().load_world(world)?;
@@ -184,6 +248,37 @@ impl RuntimeSession {
         }))
     }
 
+    /// Saves the live world as a workspace-relative `.mnsc` scene file
+    /// through the same registry-aware save path the editor uses: dynamic
+    /// component versions are rebuilt from actual content and the write is
+    /// atomic. The scene name comes from the output file stem. Does not
+    /// mutate the world.
+    pub fn save_scene(&mut self, scene_path: &str) -> Result<Value, EngineError> {
+        if !crate::workspace::is_workspace_relative(scene_path) {
+            return Err(EngineError::new(
+                "invalid_path",
+                "scene paths must stay inside the user data root",
+            ));
+        }
+        let name = std::path::Path::new(scene_path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("scene")
+            .to_string();
+        crate::scene::save_scene_with_registry_to(
+            self.user_data.as_ref(),
+            self.host.world(),
+            &name,
+            scene_path,
+            self.host.engine().registry(),
+        )
+        .map_err(|error| EngineError::new("io_error", format!("could not save scene: {error}")))?;
+        Ok(json!({
+            "path": scene_path,
+            "entities": self.host.world().entities.len(),
+        }))
+    }
+
     /// Advances the fixed-step simulation. When a simulation provider is
     /// registered the ticks run through the plugin host's FixedUpdate stage
     /// so plugins observe every tick; a registered-but-not-started provider
@@ -191,8 +286,14 @@ impl RuntimeSession {
     /// Without any simulation provider the engine's built-in loop runs
     /// directly (minimal/headless sessions without simulation plugins).
     pub fn step(&mut self, count: u64) -> Result<Value, EngineError> {
+        // Ticks run through the plugin host only: the simulation provider
+        // advances the tick and the scripting provider drives script hosts
+        // around it. A profile without a simulation provider cannot step.
         if !self.host.has_plugin(CORE_SIMULATION) {
-            return self.host.engine_mut().step(count);
+            return Err(EngineError::new(
+                "simulation_unavailable",
+                "the active profile has no simulation provider; add core.simulation to step",
+            ));
         }
         if !self.host.is_started(CORE_SIMULATION) {
             return Err(EngineError::new(
@@ -209,15 +310,29 @@ impl RuntimeSession {
             ));
         }
         for _ in 0..count {
-            self.host
-                .run_stage(SystemStage::FixedUpdate)
-                .map_err(|error| EngineError::new("plugin_error", format!("{error}")))?;
+            self.run_tick()?;
         }
         Ok(json!({
             "ticks": count,
             "tick": self.host.world().tick,
             "entities": self.host.world().entities.len()
         }))
+    }
+
+    /// Runs one whole logic tick: every `FixedUpdate` system, then every
+    /// `LateUpdate` system (which closes the tick). Plugin errors keep their
+    /// kernel code and details instead of being flattened to `plugin_error`.
+    pub fn run_tick(&mut self) -> Result<(), EngineError> {
+        for stage in [SystemStage::FixedUpdate, SystemStage::LateUpdate] {
+            self.host.run_stage(stage).map_err(|error| {
+                let mut converted = EngineError::new(error.code().to_string(), format!("{error}"));
+                if let Some(details) = error.details().cloned() {
+                    converted = converted.with_details(details);
+                }
+                converted
+            })?;
+        }
+        Ok(())
     }
 
     /// Handles one NDJSON protocol line: parse, replay-check, dispatch, then
@@ -318,15 +433,24 @@ impl RuntimeSession {
 }
 
 /// Result of the registry validation pass over a parsed scene world.
-struct SceneComponentValidation {
-    migrated: Vec<String>,
-    preserved_future: Vec<String>,
+pub(crate) struct SceneComponentValidation {
+    pub(crate) migrated: Vec<String>,
+    pub(crate) preserved_future: Vec<String>,
 }
 
-/// Registry validation pass over a freshly parsed scene world, run before the
-/// world is installed so a failure never touches the session. For every
-/// entity extension key that resolves in `engine`'s registry as a dynamic
-/// component:
+/// How unregistered extension keys are treated during a registry validation
+/// pass: scene files keep them as raw data (round-trip friendly), while
+/// snapshots produced by the engine itself must be fully understood, so
+/// unknown components are rejected.
+pub(crate) enum UnknownComponentPolicy {
+    Retain,
+    Reject,
+}
+
+/// Registry validation pass over a freshly parsed scene or snapshot world,
+/// run before the world is installed so a failure never touches the session.
+/// For every entity extension key that resolves in `engine`'s registry as a
+/// dynamic component:
 ///
 /// - the scene version comes from the world-level `moni.componentVersions`
 ///   table; a missing entry means the data is assumed to be at the registry
@@ -336,8 +460,8 @@ struct SceneComponentValidation {
 /// - values written by a newer engine version are preserved verbatim and
 ///   reported under `preservedFuture` (no error),
 /// - every current-version value gets schema defaults and schema validation,
-/// - unregistered keys and the reserved version-table key itself are kept as
-///   raw data.
+/// - unregistered keys and the reserved version-table key itself follow the
+///   [`UnknownComponentPolicy`].
 ///
 /// On success the version table is rebuilt for the live world instead of
 /// being dropped: entries for unregistered components (any version) and for
@@ -346,9 +470,10 @@ struct SceneComponentValidation {
 /// the data, while entries of components migrated/validated to the registry
 /// version are consumed (the save recomputes those). Entries whose component
 /// no longer appears on any entity are dropped.
-fn validate_scene_components(
+pub(crate) fn validate_world_components(
     engine: &Engine,
     world: &mut World,
+    policy: UnknownComponentPolicy,
 ) -> Result<SceneComponentValidation, EngineError> {
     let scene_versions = parse_component_versions(world)?;
     let mut migrated = BTreeSet::new();
@@ -359,7 +484,19 @@ fn validate_scene_components(
                 continue;
             }
             let Some(descriptor) = engine.registry().resolve(component) else {
-                continue;
+                match policy {
+                    UnknownComponentPolicy::Retain => continue,
+                    UnknownComponentPolicy::Reject => {
+                        return Err(EngineError::new(
+                            "unknown_component",
+                            format!("the snapshot contains unregistered component '{component}'"),
+                        )
+                        .with_details(json!({
+                            "entity": entity.id,
+                            "component": component,
+                        })));
+                    }
+                }
             };
             if !descriptor.is_dynamic() {
                 continue;
@@ -519,11 +656,37 @@ mod tests {
     use std::any::Any;
     use std::fs;
 
+    /// A writable directory source over the crate directory, which is the
+    /// working directory of the test binary.
+    fn crate_source() -> SharedContent {
+        std::sync::Arc::new(
+            crate::content::DirectoryContentSource::new(
+                std::env::current_dir().expect("cwd"),
+                true,
+            )
+            .expect("open the crate directory"),
+        )
+    }
+
     fn session() -> RuntimeSession {
         RuntimeSession::new(
             Engine::new(),
             Profile::named("minimal").expect("minimal profile"),
+            crate_source(),
+            crate_source(),
         )
+    }
+
+    /// Saves `world` as a scene through the session's user data source.
+    fn save_scene(session: &RuntimeSession, world: &World, name: &str, out_relative: &str) {
+        crate::scene::save_scene_with_registry_to(
+            session.user_data().as_ref(),
+            world,
+            name,
+            out_relative,
+            session.engine().registry(),
+        )
+        .expect("save scene");
     }
 
     fn line(id: &str, command: &str, args: Value) -> String {
@@ -566,7 +729,7 @@ mod tests {
     #[test]
     fn failed_commands_leave_revision_and_events_untouched() {
         let mut session = session();
-        session.handle_line(&line("1", "spawn", spawn_args("a"))).0;
+        session.handle_line(&line("1", "spawn", spawn_args("a")));
         let (response, _) = session.handle_line(&line("2", "despawn", json!({ "entity": 999 })));
         assert!(!response.ok);
         assert_eq!(
@@ -633,9 +796,8 @@ mod tests {
         assert_eq!(details["rolledBack"], json!(true));
 
         assert_eq!(session.world().entities.len(), 1, "no partial modification");
-        assert_eq!(
+        assert!(
             session.world().entities.contains_key(&1),
-            true,
             "despawned entity is restored"
         );
         assert_eq!(session.revision(), revision, "revision is restored");
@@ -786,7 +948,7 @@ mod tests {
         fn start(&mut self, context: &mut PluginContext) -> Result<(), PluginError> {
             context.register_command(
                 "test.plain",
-                json!({ "args": {} }),
+                json!({ "type": "object", "properties": {}, "additionalProperties": false }),
                 Box::new(|_engine, _args| Ok(json!({ "plain": true }))),
             )?;
             context.register_command_with(
@@ -1119,24 +1281,44 @@ mod tests {
     }
 
     #[test]
-    fn step_routes_through_the_plugin_host_when_available() {
+    fn step_requires_a_started_simulation_provider() {
         let mut session = session();
-        // No simulation plugin: step runs the engine loop directly.
+        // No simulation provider: the protocol refuses to step instead of
+        // silently bypassing the plugin host.
         let (response, _) = session.handle_line(&line("1", "step", json!({ "count": 2 })));
-        assert!(response.ok);
-        assert_eq!(session.world().tick, 2);
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.expect("error body").code,
+            "simulation_unavailable"
+        );
+        assert_eq!(session.world().tick, 0);
 
-        // With the simulation plugin registered, ticks run through the host.
+        // Registered but unstarted: refused as well.
         session
             .host_mut()
-            .register_plugin_with_permissions(
+            .register_plugin(
                 Box::new(crate::plugins::SimulationPlugin::new()),
                 &["script.execute".to_string()],
             )
             .expect("simulation registers");
         let (response, _) = session.handle_line(&line("2", "step", json!({ "count": 3 })));
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.expect("error body").code,
+            "plugin_not_started"
+        );
+        assert_eq!(session.world().tick, 0);
+
+        // Started (with its required scripting provider running): ticks run
+        // through the host.
+        crate::test_support::start_scripting(session.host_mut());
+        session
+            .host_mut()
+            .start_plugin(crate::host::CORE_SIMULATION)
+            .expect("simulation starts");
+        let (response, _) = session.handle_line(&line("3", "step", json!({ "count": 3 })));
         assert!(response.ok);
-        assert_eq!(session.world().tick, 5);
+        assert_eq!(session.world().tick, 3);
         assert_eq!(
             response
                 .events
@@ -1232,23 +1414,25 @@ mod tests {
     }
 
     /// Writes a scene into the crate-local `target/` output and returns the
-    /// workspace-relative path `RuntimeSession::load_scene` expects.
+    /// source-relative path `RuntimeSession::load_scene` expects.
     fn write_test_scene(name: &str, scene: &Value) -> String {
         let relative = format!("target/moni-session-{name}-{}.mnsc", std::process::id());
-        let path = std::env::current_dir().expect("cwd").join(&relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create target directory");
-        }
-        fs::write(
-            &path,
-            serde_json::to_string_pretty(scene).expect("scene json"),
-        )
-        .expect("write scene file");
+        crate_source()
+            .write(
+                &relative,
+                serde_json::to_string_pretty(scene)
+                    .expect("scene json")
+                    .as_bytes(),
+            )
+            .expect("write scene file");
         relative
     }
 
     fn remove_test_scene(relative: &str) {
-        std::fs::remove_file(std::env::current_dir().expect("cwd").join(relative)).ok();
+        let source = crate_source();
+        if let Ok(path) = source.physical_path(relative) {
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]
@@ -1524,9 +1708,7 @@ mod tests {
                 }),
             )
             .expect("step 2 -> 3");
-        session
-            .handle_line(&line("1", "spawn", spawn_args("keep")))
-            .0;
+        session.handle_line(&line("1", "spawn", spawn_args("keep")));
         let revision = session.revision();
         let seq = session.event_seq();
         let scene = scene_file(
@@ -1566,9 +1748,7 @@ mod tests {
             .engine_mut()
             .register_component(health_descriptor_at(1))
             .expect("register");
-        session
-            .handle_line(&line("1", "spawn", spawn_args("keep")))
-            .0;
+        session.handle_line(&line("1", "spawn", spawn_args("keep")));
         let revision = session.revision();
         let seq = session.event_seq();
         let scene = scene_file(json!({}), json!({ "hp": -5 }));
@@ -1616,11 +1796,10 @@ mod tests {
             "missing table entries are validated as the registry version"
         );
         assert!(
-            session
+            !session
                 .world()
                 .extensions
-                .get(crate::scene::COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(crate::scene::COMPONENT_VERSIONS_KEY),
             "a scene without a version table leaves none in the live world"
         );
 
@@ -1635,11 +1814,10 @@ mod tests {
         session.load_scene(&relative).expect("load scene");
         remove_test_scene(&relative);
         assert!(
-            session
+            !session
                 .world()
                 .extensions
-                .get(crate::scene::COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(crate::scene::COMPONENT_VERSIONS_KEY),
             "entries validated at the registry version are consumed, not retained"
         );
     }
@@ -1708,14 +1886,8 @@ mod tests {
         // Registry-aware save without the plugin: the version entry and the
         // v1 data round-trip unchanged.
         let out_relative = format!("target/moni-session-v1-out-{}.mnsc", std::process::id());
-        let out_path = std::env::current_dir().expect("cwd").join(&out_relative);
-        crate::scene::save_scene_with_registry(
-            session.world(),
-            "kept",
-            &out_path,
-            session.engine().registry(),
-        )
-        .expect("save scene");
+        let out_path = crate_source().physical_path(&out_relative).expect("path");
+        save_scene(&session, session.world(), "kept", &out_relative);
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(&out_path).expect("read saved scene"))
                 .expect("parse saved scene");
@@ -1762,11 +1934,10 @@ mod tests {
             "the retained v1 data migrated to v2 with schema defaults"
         );
         assert!(
-            session
+            !session
                 .world()
                 .extensions
-                .get(crate::scene::COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(crate::scene::COMPONENT_VERSIONS_KEY),
             "the consumed entry does not linger in the live world"
         );
     }
@@ -1803,14 +1974,8 @@ mod tests {
         );
 
         let out_relative = format!("target/moni-session-future-out-{}.mnsc", std::process::id());
-        let out_path = std::env::current_dir().expect("cwd").join(&out_relative);
-        crate::scene::save_scene_with_registry(
-            session.world(),
-            "future",
-            &out_path,
-            session.engine().registry(),
-        )
-        .expect("save scene");
+        let out_path = crate_source().physical_path(&out_relative).expect("path");
+        save_scene(&session, session.world(), "future", &out_relative);
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(&out_path).expect("read saved scene"))
                 .expect("parse saved scene");
@@ -1842,7 +2007,7 @@ mod tests {
         session.load_scene(&relative).expect("future values load");
         remove_test_scene(&relative);
         session.host_mut().take_events();
-        session.handle_line(&line("1", "spawn", spawn_args("b"))).0;
+        session.handle_line(&line("1", "spawn", spawn_args("b")));
         session.host_mut().take_events();
         let revision = session.revision();
 
@@ -1893,14 +2058,8 @@ mod tests {
             "target/moni-session-future-guard-out-{}.mnsc",
             std::process::id()
         );
-        let out_path = std::env::current_dir().expect("cwd").join(&out_relative);
-        crate::scene::save_scene_with_registry(
-            session.world(),
-            "unlocked",
-            &out_path,
-            session.engine().registry(),
-        )
-        .expect("save scene");
+        let out_path = crate_source().physical_path(&out_relative).expect("path");
+        save_scene(&session, session.world(), "unlocked", &out_relative);
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(&out_path).expect("read saved scene"))
                 .expect("parse saved scene");
@@ -1953,15 +2112,9 @@ mod tests {
         );
 
         let out_relative = format!("target/moni-session-rebuild-{}.mnsc", std::process::id());
-        let out_path = std::env::current_dir().expect("cwd").join(&out_relative);
+        let out_path = crate_source().physical_path(&out_relative).expect("path");
         let save = |session: &RuntimeSession| {
-            crate::scene::save_scene_with_registry(
-                session.world(),
-                "rebuild",
-                &out_path,
-                session.engine().registry(),
-            )
-            .expect("save scene");
+            save_scene(session, session.world(), "rebuild", &out_relative);
             let saved: Value =
                 serde_json::from_str(&fs::read_to_string(&out_path).expect("read saved scene"))
                     .expect("parse saved scene");
@@ -1975,13 +2128,11 @@ mod tests {
 
         // Removing the future instance drops its entry; the unregistered
         // data still carries its retained entry.
-        session
-            .handle_line(&line(
-                "1",
-                "remove_component",
-                json!({ "entity": 1, "component": "game.health" }),
-            ))
-            .0;
+        session.handle_line(&line(
+            "1",
+            "remove_component",
+            json!({ "entity": 1, "component": "game.health" }),
+        ));
         assert_eq!(
             session
                 .world()
@@ -1994,15 +2145,12 @@ mod tests {
 
         // Despawning the last carrier drops the unregistered entry too; the
         // registered but unused component never gains an entry.
-        session
-            .handle_line(&line("2", "despawn", json!({ "entity": 1 })))
-            .0;
+        session.handle_line(&line("2", "despawn", json!({ "entity": 1 })));
         assert!(
-            session
+            !session
                 .world()
                 .extensions
-                .get(crate::scene::COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(crate::scene::COMPONENT_VERSIONS_KEY),
             "no entries and no leaks remain once nothing is used"
         );
         assert_eq!(
@@ -2067,8 +2215,7 @@ mod tests {
             json!(true)
         );
         let out_relative = format!("target/moni-session-vendor-out-{}.mnsc", std::process::id());
-        let out_path = std::env::current_dir().expect("cwd").join(&out_relative);
-        crate::scene::save_scene(session.world(), "vendor", &out_path).expect("save scene");
+        save_scene(&session, session.world(), "vendor", &out_relative);
         let reloaded = session.load_scene(&out_relative).expect("reload scene");
         remove_test_scene(&relative);
         assert_eq!(reloaded["entities"], json!(1));
@@ -2139,5 +2286,245 @@ mod tests {
         assert!(!again.ok);
         assert_eq!(again.error.expect("error body").code, "entity_exists");
         assert_eq!(session.revision(), revision);
+    }
+
+    /// Test double whose FixedUpdate system fails with a kernel error code
+    /// and structured details.
+    struct StageErrorPlugin;
+
+    impl Plugin for StageErrorPlugin {
+        fn id(&self) -> &'static str {
+            "test.stage.error"
+        }
+
+        fn systems(&self) -> Vec<SystemDescriptor> {
+            vec![SystemDescriptor {
+                id: "test.stage.error.fixed_update",
+                plugin_id: "test.stage.error",
+                stage: crate::host::SystemStage::FixedUpdate,
+                affinity: crate::host::ThreadAffinity::Logic,
+                after: vec![],
+                access: vec![],
+            }]
+        }
+
+        fn start(&mut self, _context: &mut PluginContext) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn stop(&mut self, _context: &mut PluginContext) {}
+
+        fn execute(
+            &mut self,
+            stage: crate::host::SystemStage,
+            _context: &mut PluginContext,
+        ) -> Result<PluginOutput, PluginError> {
+            if stage == crate::host::SystemStage::FixedUpdate {
+                return Err(EngineError::new("test_stage_boom", "stage failure")
+                    .with_details(json!({ "frame": 7 }))
+                    .into());
+            }
+            Ok(PluginOutput::None)
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn step_preserves_plugin_error_code_and_details() {
+        let mut session = session();
+        crate::test_support::start_scripting(session.host_mut());
+        session
+            .host_mut()
+            .register_plugin(
+                Box::new(crate::plugins::SimulationPlugin::new()),
+                &["script.execute".to_string()],
+            )
+            .expect("simulation registers");
+        session
+            .host_mut()
+            .start_plugin(CORE_SIMULATION)
+            .expect("simulation starts");
+        session
+            .host_mut()
+            .register_plugin(Box::new(StageErrorPlugin), &[])
+            .expect("stage error plugin registers");
+        session
+            .host_mut()
+            .start_plugin("test.stage.error")
+            .expect("stage error plugin starts");
+        let error = session.step(1).expect_err("the stage system fails");
+        assert_eq!(
+            error.code, "test_stage_boom",
+            "the kernel error code survives the PluginError round trip"
+        );
+        assert_eq!(error.details, Some(json!({ "frame": 7 })));
+    }
+
+    #[test]
+    fn request_cache_evicts_by_bytes_before_exceeding_the_budget() {
+        let mut cache = RequestCache::new();
+        let large = json!({ "data": "x".repeat(64 * 1024) });
+        for index in 0..200_u64 {
+            let response = Response::success(json!(index), large.clone(), Vec::new(), 0, 0);
+            cache.remember(&json!(index), "snapshot", &json!({}), None, response);
+        }
+        assert!(
+            cache.bytes <= REQUEST_CACHE_BYTE_LIMIT,
+            "the cache stays within the serialized byte budget ({} bytes)",
+            cache.bytes
+        );
+        assert!(
+            cache.order.len() < REQUEST_CACHE_CAPACITY,
+            "byte eviction kicks in before the entry-count capacity"
+        );
+        assert!(
+            !cache.entries.contains_key(&json!(0).to_string()),
+            "the oldest entry was evicted"
+        );
+    }
+
+    #[test]
+    fn request_cache_stays_within_the_budget_after_300_snapshots() {
+        let mut session = session();
+        for index in 0..300_u64 {
+            session.handle_line(&line(&index.to_string(), "snapshot", json!({})));
+        }
+        assert!(
+            session.request_cache.bytes <= REQUEST_CACHE_BYTE_LIMIT,
+            "the serialized cache stays within the byte budget ({} bytes)",
+            session.request_cache.bytes
+        );
+    }
+
+    #[test]
+    fn restore_entity_rejects_unregistered_components() {
+        let mut session = session();
+        session.handle_line(&line("1", "spawn", spawn_args("a")));
+        let mut entity = session.world().entities.get(&1).expect("entity").clone();
+        entity
+            .extensions
+            .insert("vendor.custom".to_string(), json!({ "kept": true }));
+        session.handle_line(&line("2", "despawn", json!({ "entity": 1 })));
+
+        let revision = session.revision();
+        let (response, _) =
+            session.handle_line(&line("3", "restore_entity", json!({ "entity": entity })));
+        assert!(!response.ok, "restore must refuse: {:?}", response);
+        let error = response.error.expect("error body");
+        assert_eq!(error.code, "unknown_component");
+        assert_eq!(
+            error.details.expect("details")["component"],
+            json!("vendor.custom")
+        );
+        assert_eq!(session.revision(), revision, "the world is untouched");
+        assert!(session.world().entities.is_empty(), "nothing was restored");
+    }
+
+    #[test]
+    fn load_snapshot_rejects_unregistered_components() {
+        let mut session = session();
+        session.handle_line(&line("1", "spawn", spawn_args("a")));
+        let (response, _) = session.handle_line(&line("2", "snapshot", json!({})));
+        let mut snapshot = response.result.expect("snapshot");
+        snapshot["entities"]["1"]["extensions"] = json!({ "vendor.custom": { "kept": true } });
+
+        let revision = session.revision();
+        let (response, _) =
+            session.handle_line(&line("3", "load_snapshot", json!({ "snapshot": snapshot })));
+        assert!(!response.ok, "the snapshot must be refused: {:?}", response);
+        let error = response.error.expect("error body");
+        assert_eq!(error.code, "unknown_component");
+        assert_eq!(
+            error.details.expect("details")["component"],
+            json!("vendor.custom")
+        );
+        assert_eq!(session.revision(), revision, "the world is untouched");
+    }
+
+    #[test]
+    fn load_snapshot_migrates_registered_components_like_scene_loads() {
+        let mut session = session();
+        session
+            .engine_mut()
+            .register_component(health_descriptor_at(2))
+            .expect("register");
+        session
+            .engine_mut()
+            .register_component_migrator(
+                "game.health",
+                1,
+                2,
+                Box::new(|value| {
+                    let hp = value
+                        .get("hp")
+                        .and_then(Value::as_f64)
+                        .ok_or("missing 'hp'")?;
+                    Ok(json!({ "hp": hp + 100.0, "max_hp": 100 }))
+                }),
+            )
+            .expect("step 1 -> 2");
+
+        session.handle_line(&line("1", "spawn", spawn_args("migrate")));
+        let (response, _) = session.handle_line(&line("2", "snapshot", json!({})));
+        let mut snapshot = response.result.expect("snapshot");
+        snapshot["entities"]["1"]["extensions"] = json!({ "game.health": { "hp": 40 } });
+        snapshot["extensions"] = json!({ "moni.componentVersions": { "game.health": 1 } });
+
+        let (response, _) =
+            session.handle_line(&line("3", "load_snapshot", json!({ "snapshot": snapshot })));
+        assert!(response.ok, "{:?}", response.error);
+        let result = response.result.expect("result");
+        assert_eq!(result["loaded"], json!(true));
+        assert_eq!(result["migrated"], json!(["game.health"]));
+        let stored = &session.world().entities.get(&1).expect("entity").extensions["game.health"];
+        assert_eq!(stored["hp"], json!(140.0), "the migrator chain ran 1 -> 2");
+        assert_eq!(stored["max_hp"], json!(100), "schema defaults apply");
+    }
+
+    #[test]
+    fn protocol_save_refuses_mnsc_paths() {
+        let mut session = session();
+        session.handle_line(&line("1", "spawn", spawn_args("a")));
+        let revision = session.revision();
+        let target = format!("target/moni-snapshot-{}.mnsc", std::process::id());
+        let (response, _) = session.handle_line(&line("2", "save", json!({ "path": target })));
+        assert!(!response.ok, "{:?}", response.error);
+        assert_eq!(
+            response.error.expect("error body").code,
+            "invalid_path",
+            "protocol save never writes .mnsc files"
+        );
+        assert!(
+            !crate_source().exists(&target),
+            "no .mnsc file is written by protocol save"
+        );
+        assert_eq!(session.revision(), revision);
+    }
+
+    #[test]
+    fn session_save_scene_writes_a_registry_aware_scene_file() {
+        let mut session = session();
+        session.handle_line(&line("1", "spawn", spawn_args("saved")));
+        let relative = format!("target/moni-session-save-{}.mnsc", std::process::id());
+        let result = session.save_scene(&relative).expect("save scene");
+        assert_eq!(result["path"], json!(relative));
+        assert_eq!(result["entities"], json!(1));
+        let saved: Value = serde_json::from_str(
+            &String::from_utf8(
+                session
+                    .user_data()
+                    .read(&relative)
+                    .expect("read saved scene"),
+            )
+            .expect("utf-8"),
+        )
+        .expect("parse saved scene");
+        assert_eq!(saved["format"], json!("moni-scene"));
+        assert_eq!(saved["version"], json!(2));
+        assert_eq!(saved["entities"][0]["name"], json!("saved"));
+        remove_test_scene(&relative);
     }
 }

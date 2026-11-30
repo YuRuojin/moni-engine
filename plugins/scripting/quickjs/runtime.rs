@@ -26,6 +26,10 @@ pub struct QuickJsScriptRuntime {
     /// the cumulative time exceeds it, remaining runnable entities are
     /// skipped (not disabled) for that tick.
     tick_budget: Duration,
+    /// Round-robin offset into the runnable order: scripts that consumed the
+    /// shared budget advance it, so a script at a fixed world position cannot
+    /// starve the entities behind it.
+    rotation: usize,
     /// Injectable clock for budget accounting; production uses `Instant::now`.
     /// Tests inject a stepped fake clock so budget exhaustion is deterministic
     /// instead of depending on machine speed (CI runners vary widely).
@@ -43,6 +47,7 @@ impl QuickJsScriptRuntime {
         Self {
             hosts: BTreeMap::new(),
             tick_budget: budget,
+            rotation: 0,
             now: Box::new(Instant::now),
         }
     }
@@ -55,12 +60,13 @@ impl QuickJsScriptRuntime {
     }
 
     /// Sets the wall-time budget shared by all script hooks within one tick.
-    /// The budget accumulates the elapsed time of every `run_tick` call; once
-    /// it is exhausted, remaining runnable entities are skipped for the
-    /// current tick, each reported through `Event::ScriptError` with code
-    /// `script_budget_exceeded`. Skipped entities keep their hosts and
-    /// enabled state and simply resume on the next tick. The per-hook 50ms
-    /// limit in `ScriptHost` is unaffected.
+    /// The budget accumulates the elapsed time of host creation and every
+    /// `run_tick` call; once it is exhausted, remaining runnable entities are
+    /// skipped for the current tick and reported with a single summary
+    /// `Event::ScriptError` per tick (code `script_budget_exceeded`). Skipped
+    /// entities keep their hosts and enabled state and simply resume on the
+    /// next tick; the execution start rotates so no fixed position starves.
+    /// The per-hook 50ms limit in `ScriptHost` is unaffected.
     pub fn set_tick_budget(&mut self, budget: Duration) {
         self.tick_budget = budget;
     }
@@ -83,15 +89,27 @@ impl std::fmt::Debug for QuickJsScriptRuntime {
 }
 
 impl ScriptRuntime for QuickJsScriptRuntime {
+    fn limits(&self) -> serde_json::Value {
+        serde_json::json!({
+            "memoryBytes": crate::SCRIPT_MEMORY_LIMIT,
+            "stackBytes": crate::SCRIPT_STACK_LIMIT,
+            "perHookMs": crate::SCRIPT_TIME_LIMIT.as_millis() as u64,
+            "tickBudgetMs": self.tick_budget.as_millis() as u64,
+        })
+    }
+
     fn tick(&mut self, world: &mut World, tick: u64, dt: f64) -> ScriptTickOutput {
         // Only the IDs are collected up front; entities are re-borrowed
         // immutably from the world at their use sites, never cloned.
-        let runnable: Vec<EntityId> = world
+        let collected: Vec<EntityId> = world
             .entities
             .values()
             .filter(|entity| entity.script.as_ref().is_some_and(|script| script.enabled))
             .map(|entity| entity.id)
             .collect();
+        // Rotate the execution start by the consumed offset so scripts at a
+        // fixed world position cannot starve the entities behind them.
+        let runnable = rotate(&collected, self.rotation);
 
         // Drop hosts whose entity disappeared or lost its script entirely.
         // Disabled scripts keep their host so re-enabling preserves state.
@@ -104,18 +122,16 @@ impl ScriptRuntime for QuickJsScriptRuntime {
 
         let mut output = ScriptTickOutput::default();
         let mut budget_used = Duration::ZERO;
+        let mut executed = 0_usize;
+        let mut skipped = 0_usize;
+        let mut skipped_entity = None;
         for entity_id in runnable {
             // Out of budget: skip the rest of the tick. Skipped entities keep
-            // their hosts and enabled state untouched and resume next tick.
+            // their hosts and enabled state untouched and resume next tick;
+            // the tick reports one summary event, not one per script.
             if budget_used >= self.tick_budget {
-                output.events.push(Event::ScriptError {
-                    entity: entity_id,
-                    code: "script_budget_exceeded".to_string(),
-                    message: format!(
-                        "per-tick script budget of {:?} exhausted; script skipped for this tick",
-                        self.tick_budget
-                    ),
-                });
+                skipped += 1;
+                skipped_entity.get_or_insert(entity_id);
                 continue;
             }
             // Compare the stored host source against the world without
@@ -129,13 +145,16 @@ impl ScriptRuntime for QuickJsScriptRuntime {
             };
             // Create or replace the host when the source changed; creation
             // failures follow the same disable-and-report path as run errors.
+            // Creation time counts against the shared tick budget.
             if self
                 .hosts
                 .get(&entity_id)
                 .is_none_or(|(_, source)| source.as_str() != script.source.as_str())
             {
+                let create_started = (self.now)();
                 match ScriptHost::new(script.source.as_str()) {
                     Ok(host) => {
+                        budget_used += (self.now)().duration_since(create_started);
                         let source = script.source.clone();
                         self.hosts.insert(entity_id, (host, source));
                     }
@@ -146,6 +165,8 @@ impl ScriptRuntime for QuickJsScriptRuntime {
                             entity: entity_id,
                             code: failure.code,
                             message: failure.message,
+                            line: failure.line,
+                            column: failure.column,
                         });
                         continue;
                     }
@@ -164,6 +185,7 @@ impl ScriptRuntime for QuickJsScriptRuntime {
                 let started = (self.now)();
                 let result = host.run_tick(entity, tick, dt);
                 budget_used += (self.now)().duration_since(started);
+                executed += 1;
                 result
             };
             match run_result {
@@ -191,10 +213,29 @@ impl ScriptRuntime for QuickJsScriptRuntime {
                         entity: entity_id,
                         code: failure.code,
                         message: failure.message,
+                        line: failure.line,
+                        column: failure.column,
                     });
                 }
             }
         }
+        // One summary event per tick for the scripts the budget skipped;
+        // per-script events would scale with entity count, not with data.
+        if let Some(entity) = skipped_entity {
+            output.events.push(Event::ScriptError {
+                entity,
+                code: "script_budget_exceeded".to_string(),
+                message: format!(
+                    "per-tick script budget of {:?} exhausted after {executed} script(s); skipped {skipped} for this tick",
+                    self.tick_budget
+                ),
+                line: None,
+                column: None,
+            });
+        }
+        // Advance the rotation past the scripts that ran, so the next tick
+        // starts behind them; a fully-exhausted budget still makes progress.
+        self.rotation = self.rotation.wrapping_add(executed.max(1));
         output
     }
 
@@ -214,6 +255,21 @@ fn disable_script(world: &mut World, entity_id: EntityId, failure: &crate::Scrip
         script.enabled = false;
         script.last_error = Some(failure.message.clone());
     }
+}
+
+/// Rotates the runnable order so execution starts at `start` instead of the
+/// first world position; a fully-run tick advances past everything, keeping
+/// the original relative order.
+fn rotate(list: &[EntityId], start: usize) -> Vec<EntityId> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let start = start % list.len();
+    list[start..]
+        .iter()
+        .chain(list[..start].iter())
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -325,6 +381,52 @@ function onTick(ctx, dt) {
                 _ => None,
             })
             .collect()
+    }
+
+    fn script_error_location(
+        output: &ScriptTickOutput,
+    ) -> Vec<(EntityId, Option<u32>, Option<u32>)> {
+        output
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ScriptError {
+                    entity,
+                    line,
+                    column,
+                    ..
+                } => Some((*entity, *line, *column)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runtime_errors_report_line_and_column() {
+        let mut world = world_with(vec![scripted_entity(
+            1,
+            "function onTick(ctx, dt) {\n  throw new Error(\"boom\");\n}",
+        )]);
+        let mut runtime = QuickJsScriptRuntime::new();
+
+        let output = runtime.tick(&mut world, 1, 0.016);
+
+        let locations = script_error_location(&output);
+        assert_eq!(
+            locations,
+            vec![(1, Some(2), Some(13))],
+            "the exception reports the throw expression on line 2: {output:?}"
+        );
+    }
+
+    #[test]
+    fn syntax_errors_report_line_and_column() {
+        let failure = crate::ScriptHost::new("function onTick(ctx, dt) {\n  ));\n}")
+            .expect_err("a syntax error fails host creation");
+        assert!(
+            failure.line.is_some() && failure.column.is_some(),
+            "syntax errors carry line and column: {failure:?}"
+        );
     }
 
     #[test]
@@ -498,8 +600,61 @@ function onTick(ctx, dt) {
 
         // With the budget restored, entity 2 resumes on the next tick; the
         // counter continues instead of restarting, proving state survived.
+        // The rotation moved the start past the script that ran, so the log
+        // order is compared per entity rather than per tick.
         runtime.set_tick_budget(Duration::from_secs(1));
         let output = runtime.tick(&mut world, 3, 0.016);
-        assert_eq!(script_logs(&output), vec![(1, BUSY_SUM), (2, "count-2")]);
+        let mut logs = script_logs(&output);
+        logs.sort_by_key(|(entity, _)| *entity);
+        assert_eq!(logs, vec![(1, BUSY_SUM), (2, "count-2")]);
+    }
+
+    #[test]
+    fn budget_exhaustion_reports_one_summary_event_and_rotates_execution() {
+        let mut world = world_with(vec![
+            scripted_entity(1, BUSY_SOURCE),
+            scripted_entity(2, COUNTER_SOURCE),
+            scripted_entity(3, COUNTER_SOURCE),
+        ]);
+        // Every measured run consumes exactly 5ms, so a 5ms budget fits one
+        // script per tick.
+        let mut runtime = QuickJsScriptRuntime::with_tick_budget(Duration::from_millis(5))
+            .with_clock(stepped_clock(5));
+
+        // Tick 1 runs entity 1 only; entities 2 and 3 share one summary
+        // event instead of one event each.
+        let output = runtime.tick(&mut world, 1, 0.016);
+        assert_eq!(script_logs(&output), vec![(1, BUSY_SUM)]);
+        let budget_events = script_errors(&output);
+        assert_eq!(
+            budget_events.len(),
+            1,
+            "one summary event per tick, not one per skipped script"
+        );
+        assert_eq!(budget_events[0].1, "script_budget_exceeded");
+        assert!(
+            script_errors(&output)[0].0 == 2 || script_errors(&output)[0].0 == 3,
+            "the summary names the first skipped script"
+        );
+
+        // The rotation advances past the script that ran, so later entities
+        // execute within a few ticks instead of being starved forever.
+        let mut ran_entity_2 = false;
+        let mut ran_entity_3 = false;
+        for tick in 2..6 {
+            let output = runtime.tick(&mut world, tick, 0.016);
+            for (entity, _) in script_logs(&output) {
+                if entity == 2 {
+                    ran_entity_2 = true;
+                }
+                if entity == 3 {
+                    ran_entity_3 = true;
+                }
+            }
+        }
+        assert!(
+            ran_entity_2 && ran_entity_3,
+            "entities behind the budget hog execute within a few ticks"
+        );
     }
 }

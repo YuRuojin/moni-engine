@@ -18,6 +18,12 @@ Asset import belongs to [`assets/`](../assets/README_en.md); platform-specific r
 
 Name target platforms and package formats by their actual responsibilities. A target may reuse a generic builder, but its plugin owns platform-specific behavior. Complete one desktop target exporting an independent project before expanding the target matrix.
 
+| Plugin | Status | Capabilities |
+|---|---|---|
+| [`windows/`](windows/README_en.md) | Implemented (`platform.windows`) | Export assembly, MSIX packaging, Authenticode signing, Windows Sandbox verification config |
+
+Linux, macOS, HarmonyOS, Android, iOS, and Web remain planned directions with no implementation directory.
+
 ## Performance and stability
 
 - Player packages contain only the selected target and enabled plugins, never the editor, development tools, or other platform binaries.
@@ -28,4 +34,4 @@ Name target platforms and package formats by their actual responsibilities. A ta
 
 ## Current limitations
 
-Only a local development client exists. Project exporters, dependency collection, a cross-platform build matrix, signing, installable packages, and HarmonyOS support are not implemented. Every named target is a future plugin direction.
+Windows (`windows-x86_64`) export assembly, MSIX packaging, and signing are implemented. There is no cross-platform build matrix beyond that exporter, no installers for other platforms, no `.msixbundle` or store submission package, and no HarmonyOS support. Every other target name remains a future plugin direction.

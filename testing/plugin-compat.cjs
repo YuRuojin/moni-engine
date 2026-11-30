@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-const executable = process.env.MONI_ENGINE || path.join("target", "debug", `moni-engine${process.platform === "win32" ? ".exe" : ""}`);
+const executable = process.env.MONI_BIN || path.join("target", "debug", `moni${process.platform === "win32" ? ".exe" : ""}`);
 const results = [];
 
 function run(args, expectedStatus = 0) {
@@ -52,7 +52,7 @@ verify("capabilities-and-static-api", () => {
 verify("profile-dependency-order", () => {
   const profile = json(["profile", "dump", "--profile", "default"]);
   const ids = profile.plugins.map(plugin => plugin.manifest.id);
-  if (ids.join(",") !== "core.fbx,core.render,core.simulation") throw new Error("unexpected default profile");
+  if (ids.join(",") !== "core.fbx,core.render,core.scripting,core.simulation") throw new Error("unexpected default profile");
 });
 
 verify("headless-and-minimal", () => {

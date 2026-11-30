@@ -11,12 +11,19 @@
   "format": "moni-game-project",
   "version": 1,
   "name": "my-game",
-  "engine": "0.1.0",
+  "engine": "0.2.0",
   "profile": "default",
   "scene": "scenes/main.mnsc",
   "plugins": [],
   "patches": [],
-  "dependencies": {}
+  "dependencies": {},
+  "build": {
+    "targets": ["windows-x86_64"],
+    "configuration": "release",
+    "product": { "name": "My Game", "version": "0.1.0", "publisher": "CN=Moni" },
+    "content": { "include": ["scenes/**", "scripts/**", "assets/**"], "exclude": [] },
+    "installer": "msix"
+  }
 }
 ```
 
@@ -25,6 +32,7 @@
 - `profile` 使用静态 profile 名称；`plugins` 添加显式插件，`patches` 应用有序启停覆盖。
 - `scene` 必须是项目内相对路径，禁止绝对路径和 `..`。
 - `dependencies` 保存项目的直接依赖及版本；当前模板为空。
+- `build` 保存导出设置，全部字段有默认值：目标、配置、产品名称/版本/发布者/图标、内容包含与排除规则、安装包形式（`msix` 或 `none`）和更新地址。字段语义与默认值见 [build.md](build.md)。
 
 ## `moni.lock`
 
@@ -43,14 +51,16 @@
 moni new my-game
 cd my-game
 moni run
+moni compile
+moni build
 moni doctor
 moni editor
 moni profile dump
 ```
 
-`moni new` 复制 `templates/minimal-game/`、设置项目名、生成锁文件并初始化独立 Git 仓库。`moni run` 按需通过 `npm ci` 安装锁定依赖，执行 TypeScript 构建，然后使用项目的 profile 和 `.mnsc` 场景启动客户端。
+`moni new` 复制 `templates/minimal-game/`、把 `engine` 固定为当前引擎版本、设置项目名、生成锁文件并初始化独立 Git 仓库。`moni run` 用内嵌 TypeScript 编译器把 `scripts/**.ts` 编译到 `build/**.js`（不需要 npm），然后使用项目的 profile 和 `.mnsc` 场景启动客户端。`moni build` 导出便携游戏与安装包，见 [build.md](build.md)。
 
-当前 `run` 从引擎安装或源码模板目录查找模板；正式发布时需要把模板随引擎分发，不能依赖开发机源码路径。
+`moni new` 优先从可执行文件旁的 `templates/minimal-game/` 读取模板（`moni dist` 组装的分发包含它），开发构建回退到源码树模板。`moni doctor` 除工程、场景、profile 与锁文件外，还检查导出前置条件（玩家模板、图标文件、Windows SDK 工具、签名配置）并以结构化的 `export` 段报告，缺失项不阻塞非导出用途。
 
 ## 编辑器中的工程
 

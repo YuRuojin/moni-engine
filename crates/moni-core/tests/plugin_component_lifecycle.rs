@@ -7,11 +7,11 @@
 //! would use.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use moni_core::components::{ComponentDescriptor, PropertyField, PropertySchema, PropertyType};
+use moni_core::content::{DirectoryContentSource, SharedContent};
 use moni_core::engine::{Engine, Entity, Transform, World};
 use moni_core::host::{
     Plugin, PluginContext, PluginError, PluginOutput, PluginRegistry, SystemStage,
@@ -93,8 +93,16 @@ impl Plugin for HealthPlugin {
 }
 
 fn session_with_plugin() -> RuntimeSession {
-    let mut session =
-        RuntimeSession::new(Engine::new(), Profile::named("minimal").expect("minimal"));
+    let source: SharedContent = std::sync::Arc::new(
+        DirectoryContentSource::new(std::env::current_dir().expect("cwd"), true)
+            .expect("open the crate directory"),
+    );
+    let mut session = RuntimeSession::new(
+        Engine::new(),
+        Profile::named("minimal").expect("minimal"),
+        source.clone(),
+        source,
+    );
     session
         .host_mut()
         .register_plugin(Box::new(HealthPlugin), &[])
@@ -102,18 +110,15 @@ fn session_with_plugin() -> RuntimeSession {
     session
 }
 
-/// Scene paths are workspace-relative by contract (same rule as the
+/// Scene paths are source-relative by contract (same rule as the
 /// protocol's save/load), so the test writes under the crate's target dir.
-fn temp_scene_path(label: &str) -> PathBuf {
-    PathBuf::from(format!(
-        "target/lifecycle-{label}-{}.mnsc",
-        std::process::id()
-    ))
+fn temp_scene_path(label: &str) -> String {
+    format!("target/lifecycle-{label}-{}.mnsc", std::process::id())
 }
 
 /// Writes the initial v2 scene (registry-current values), then rewrites it
 /// into a v1 scene: old value shape plus a version table entry of 1.
-fn write_v1_scene(session: &RuntimeSession, path: &PathBuf) {
+fn write_v1_scene(session: &RuntimeSession, path: &str) {
     let mut world = World::default();
     world.entities.insert(
         1,
@@ -131,20 +136,30 @@ fn write_v1_scene(session: &RuntimeSession, path: &PathBuf) {
         },
     );
     world.next_entity_id = 2;
-    scene::save_scene_with_registry(&world, "lifecycle", path, session.engine().registry())
-        .expect("v2 scene saves");
+    scene::save_scene_with_registry_to(
+        session.user_data().as_ref(),
+        &world,
+        "lifecycle",
+        path,
+        session.engine().registry(),
+    )
+    .expect("v2 scene saves");
     let mut scene_json: Value =
-        serde_json::from_str(&std::fs::read_to_string(path).expect("scene readable"))
+        serde_json::from_slice(&session.user_data().read(path).expect("scene readable"))
             .expect("scene parses");
     let entity = &mut scene_json["entities"][0];
     entity["components"][COMPONENT] = json!({ "hp": 80 });
     scene_json["extensions"][scene::COMPONENT_VERSIONS_KEY] =
         json!({ COMPONENT: SCENE_VERSION_V1 });
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&scene_json).expect("serialize"),
-    )
-    .expect("v1 scene written");
+    session
+        .user_data()
+        .write(
+            path,
+            serde_json::to_string_pretty(&scene_json)
+                .expect("serialize")
+                .as_bytes(),
+        )
+        .expect("v1 scene written");
 }
 
 #[test]
@@ -161,9 +176,7 @@ fn third_party_component_lifecycle_end_to_end() {
 
     // Scene load migrates v1 → v2 through the registered migrator and
     // validates against the session registry.
-    let loaded = session
-        .load_scene(scene_path.to_str().expect("utf8 path"))
-        .expect("v1 scene loads");
+    let loaded = session.load_scene(&scene_path).expect("v1 scene loads");
     assert_eq!(loaded["migrated"], json!([COMPONENT]));
     let value = session.world().entities[&1]
         .extensions
@@ -192,16 +205,21 @@ fn third_party_component_lifecycle_end_to_end() {
     );
 
     // Save through the registry-aware path: the version table reflects v2.
-    scene::save_scene_with_registry(
+    scene::save_scene_with_registry_to(
+        session.user_data().as_ref(),
         session.world(),
         "lifecycle",
         &scene_path,
         session.engine().registry(),
     )
     .expect("scene saves");
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(&scene_path).expect("saved scene readable"))
-            .expect("saved scene parses");
+    let saved: Value = serde_json::from_slice(
+        &session
+            .user_data()
+            .read(&scene_path)
+            .expect("saved scene readable"),
+    )
+    .expect("saved scene parses");
     assert_eq!(
         saved["extensions"][scene::COMPONENT_VERSIONS_KEY][COMPONENT],
         json!(SCENE_VERSION_V2)
@@ -252,7 +270,12 @@ fn third_party_component_lifecycle_end_to_end() {
         response.error
     );
 
-    let _ = std::fs::remove_file(&scene_path);
+    let _ = std::fs::remove_file(
+        session
+            .user_data()
+            .physical_path(&scene_path)
+            .expect("scene path"),
+    );
 }
 
 #[test]
@@ -263,19 +286,27 @@ fn invalid_scene_value_never_replaces_the_session_world() {
     // A v1 scene whose migrator output violates the v2 schema ('current' is
     // not an integer): load must fail and leave the session untouched.
     write_v1_scene(&session, &scene_path);
-    let mut scene_json: Value =
-        serde_json::from_str(&std::fs::read_to_string(&scene_path).expect("scene readable"))
-            .expect("scene parses");
-    scene_json["entities"][0]["components"][COMPONENT] = json!({ "hp": "not-a-number" });
-    std::fs::write(
-        &scene_path,
-        serde_json::to_string_pretty(&scene_json).expect("serialize"),
+    let mut scene_json: Value = serde_json::from_slice(
+        &session
+            .user_data()
+            .read(&scene_path)
+            .expect("scene readable"),
     )
-    .expect("broken scene written");
+    .expect("scene parses");
+    scene_json["entities"][0]["components"][COMPONENT] = json!({ "hp": "not-a-number" });
+    session
+        .user_data()
+        .write(
+            &scene_path,
+            serde_json::to_string_pretty(&scene_json)
+                .expect("serialize")
+                .as_bytes(),
+        )
+        .expect("broken scene written");
 
     let (revision, event_seq) = (session.revision(), session.event_seq());
     let error = session
-        .load_scene(scene_path.to_str().expect("utf8 path"))
+        .load_scene(&scene_path)
         .expect_err("migrator output violating the schema must fail");
     assert_eq!(error.code, "invalid_component");
     assert_eq!(
@@ -293,5 +324,10 @@ fn invalid_scene_value_never_replaces_the_session_world() {
         "failed load keeps the old world"
     );
 
-    let _ = std::fs::remove_file(&scene_path);
+    let _ = std::fs::remove_file(
+        session
+            .user_data()
+            .physical_path(&scene_path)
+            .expect("scene path"),
+    );
 }

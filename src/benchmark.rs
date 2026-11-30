@@ -1,11 +1,10 @@
-use std::fs;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
 use serde::Serialize;
 use serde_json::json;
 
-use moni_core::engine::{Engine, Event};
+use moni_core::engine::Event;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct BenchmarkSummary {
@@ -62,12 +61,15 @@ impl BenchmarkReport {
     }
 }
 
-pub fn write_report(report: &BenchmarkReport, raw_path: &str) -> anyhow::Result<()> {
-    let path = moni_core::workspace_path(raw_path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, serde_json::to_string_pretty(report)?)?;
+pub fn write_report(
+    workspace: &crate::bootstrap::Workspace,
+    report: &BenchmarkReport,
+    raw_path: &str,
+) -> anyhow::Result<()> {
+    workspace
+        .user_data()
+        .write(raw_path, serde_json::to_string_pretty(report)?.as_bytes())
+        .with_context(|| format!("could not write the benchmark report '{raw_path}'"))?;
     Ok(())
 }
 
@@ -77,7 +79,6 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
 
     let mut scene = "2d";
-    let mut script = None;
     let mut frames = 600_u64;
     let mut warmup_frames = 60_u64;
     let mut output = None;
@@ -92,14 +93,6 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
                 if scene != "2d" && scene != "3d" {
                     bail!("--scene must be 2d or 3d");
                 }
-            }
-            "--script" => {
-                index += 1;
-                script = Some(
-                    args.get(index)
-                        .ok_or_else(|| anyhow::anyhow!("--script requires a path"))?
-                        .clone(),
-                );
             }
             "--frames" => {
                 index += 1;
@@ -129,14 +122,22 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
         bail!("--warmup must be smaller than --frames");
     }
 
-    let source = read_script(script.as_deref(), scene)?;
-    let mut engine = create_engine(scene, source)?;
-    engine.set_script_runtime(Box::new(moni_script::QuickJsScriptRuntime::new()));
+    // The benchmark runs through the same plugin-host composition as the
+    // engine: the scripting plugin owns the runtime, so a scripted entity in
+    // the scene would execute exactly as it does in the client.
+    let workspace = crate::bootstrap::Workspace::current()?;
+    let mut session = crate::bootstrap::serve_session(&workspace)?;
+    let scene_file = if scene == "3d" {
+        "testing/assets/benchmark-3d.mnsc"
+    } else {
+        "testing/assets/benchmark-2d.mnsc"
+    };
+    session.load_scene(scene_file)?;
     let mut samples = Vec::with_capacity((frames - warmup_frames) as usize);
     for frame in 0..frames {
         let started = Instant::now();
-        engine.step(1)?;
-        let events = engine.take_events();
+        session.step(1)?;
+        let events = session.host_mut().take_events();
         let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
         if events
             .iter()
@@ -158,7 +159,7 @@ pub fn run(args: Vec<String>) -> anyhow::Result<()> {
         warmup_frames,
         samples,
     )?;
-    write_report(&report, &output)?;
+    write_report(&workspace, &report, &output)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -181,22 +182,6 @@ fn parse_positive(value: Option<&String>, option: &str) -> anyhow::Result<u64> {
         bail!("{option} must be at least 1");
     }
     Ok(value)
-}
-
-fn read_script(script: Option<&str>, _scene: &str) -> anyhow::Result<String> {
-    let default_script = "examples/dist/model-orbit.js";
-    let raw_path = script.unwrap_or(default_script);
-    let path = moni_core::workspace_path(raw_path)?;
-    fs::read_to_string(&path)
-        .with_context(|| format!("could not read {}; run npm run build first", path.display()))
-}
-
-fn create_engine(scene: &str, source: String) -> anyhow::Result<Engine> {
-    if scene == "3d" {
-        crate::demo_engine_3d(source)
-    } else {
-        crate::demo_engine(source)
-    }
 }
 
 fn summarize(samples: &[f64]) -> BenchmarkSummary {

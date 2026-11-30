@@ -1,16 +1,13 @@
-//! Project-mode integration for the editor document: with the process
-//! working directory moved to the project root (what `moni editor
-//! --project` and in-app project opens do), the document resolves, edits,
-//! and saves every workspace-relative path under the project root.
-//!
-//! This lives in its own integration-test binary because the working
-//! directory is process-wide: unit tests in the same binary as the document
-//! tests run in parallel and must not chdir.
+//! Project-mode integration for the editor document: with the project root
+//! installed as the session's content source, the document resolves, edits,
+//! and saves every source-relative path under the project root without
+//! touching the process working directory.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use moni_core::content::{DirectoryContentSource, SharedContent};
 use moni_core::engine::{Engine, Entity, ScriptState, Transform, World};
 use moni_core::profile::Profile;
 use moni_core::project::GameProject;
@@ -18,14 +15,9 @@ use moni_core::scene;
 use moni_core::session::RuntimeSession;
 use moni_editor::document::EditorDocument;
 
+/// A fresh scratch directory inside the crate's ignored target directory.
 fn temp_root() -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "moni-editor-project-integration-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create temp project root");
-    root
+    moni_core::scratch::scratch_dir(Path::new(env!("CARGO_MANIFEST_DIR")), "project-integration")
 }
 
 fn world_with_main_scene() -> World {
@@ -58,9 +50,8 @@ fn world_with_main_scene() -> World {
 fn project_scene_edit_and_save_resolve_under_the_project_root() {
     let root = temp_root();
 
-    // Seed the project: manifest, main scene, alternate scene, and the
-    // script file the main scene references.
-    let session = RuntimeSession::new(Engine::new(), Profile::named("editor").expect("profile"));
+    // Seed the project: manifest plus the script file the main scene
+    // references; the scenes are written through the content source below.
     fs::create_dir_all(root.join("scenes")).expect("scenes dir");
     fs::create_dir_all(root.join("scripts")).expect("scripts dir");
     fs::write(
@@ -68,27 +59,13 @@ fn project_scene_edit_and_save_resolve_under_the_project_root() {
         "function tick() {}".as_bytes(),
     )
     .expect("write script");
-    scene::save_scene_with_registry(
-        &world_with_main_scene(),
-        "integration-main",
-        &root.join("scenes/main.mnsc"),
-        session.engine().registry(),
-    )
-    .expect("seed main scene");
-    scene::save_scene_with_registry(
-        &World::default(),
-        "integration-alt",
-        &root.join("scenes/alt.mnsc"),
-        session.engine().registry(),
-    )
-    .expect("seed alt scene");
     fs::write(
         root.join("game.mngp"),
         serde_json::json!({
             "format": "moni-game-project",
             "version": 1,
             "name": "integration",
-            "engine": env!("CARGO_PKG_VERSION"),
+            "engine": moni_core::ENGINE_VERSION,
             "profile": "default",
             "scene": "scenes/main.mnsc",
         })
@@ -96,15 +73,40 @@ fn project_scene_edit_and_save_resolve_under_the_project_root() {
     )
     .expect("write game.mngp");
 
-    // The composition-root open flow: load the project, verify the main
-    // scene, then move the working directory to the project root.
+    // The composition-root open flow: load the project and hand its root to
+    // the session as the content source. The process working directory is
+    // never changed.
     let project = GameProject::load(&root).expect("load project");
+    let source: SharedContent = std::sync::Arc::new(
+        DirectoryContentSource::new(&root, true).expect("open the project root"),
+    );
+    let session = RuntimeSession::new(
+        Engine::new(),
+        Profile::named("editor").expect("profile"),
+        source.clone(),
+        source,
+    );
+    scene::save_scene_with_registry_to(
+        session.user_data().as_ref(),
+        &world_with_main_scene(),
+        "integration-main",
+        "scenes/main.mnsc",
+        session.engine().registry(),
+    )
+    .expect("seed main scene");
+    scene::save_scene_with_registry_to(
+        session.user_data().as_ref(),
+        &World::default(),
+        "integration-alt",
+        "scenes/alt.mnsc",
+        session.engine().registry(),
+    )
+    .expect("seed alt scene");
     let main_scene = project.scene_path(&root).expect("main scene path");
     assert!(main_scene.is_file(), "the main scene exists under the root");
-    std::env::set_current_dir(&root).expect("chdir into the project root");
 
-    // From here on every workspace-relative path resolves under the project
-    // root — including the scene's script path.
+    // Every source-relative path resolves under the project root, including
+    // the scene's script path.
     let mut document =
         EditorDocument::new(session, &project.scene).expect("open the project main scene");
     assert_eq!(document.scene_path(), "scenes/main.mnsc");

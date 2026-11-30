@@ -2,7 +2,7 @@
 
 中文 | [English](profiles_en.md)
 
-`src/profile.rs` 提供静态插件清单、依赖解析、目标过滤、静态 bundles、profile patch 和有效插件树导出。此阶段没有动态插件仓库或动态库 ABI。
+`crates/moni-core/src/profile.rs` 提供静态插件清单契约、依赖解析、目标过滤、profile patch 和有效插件树导出。bundle 与命名 profile 定义在 [`profiles/profiles.json`](../profiles/README.md)（构建期嵌入），具体插件清单由组合根的静态表（`src/bootstrap.rs` 的 `plugin_manifests`）提供并通过 `PluginRegistrySource` 传入解析器；核心不依赖任何插件 crate，`core.simulation` 由核心自身提供。新增插件只需要在组合根静态表加清单与工厂，并在数据文件里加入目标 bundle。此阶段没有动态插件仓库或动态库 ABI。
 
 ## 插件清单
 

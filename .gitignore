@@ -2,6 +2,7 @@
 /target
 /crates/*/target
 /plugins/**/target
+/tools/*/target
 
 # Node.js
 /node_modules

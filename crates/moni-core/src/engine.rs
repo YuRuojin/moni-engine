@@ -500,6 +500,11 @@ pub enum Event {
         entity: EntityId,
         code: String,
         message: String,
+        /// 1-based source line of the thrown exception, when reported.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        column: Option<u32>,
     },
     InvalidScriptCommand {
         entity: EntityId,
@@ -593,6 +598,11 @@ pub trait ScriptRuntime: std::fmt::Debug {
     fn tick(&mut self, world: &mut World, tick: u64, dt: f64) -> ScriptTickOutput;
     fn host_count(&self) -> usize;
     fn clear(&mut self);
+    /// The runtime's resource limits, surfaced into the capabilities
+    /// description by the owning scripting plugin.
+    fn limits(&self) -> Value {
+        json!({})
+    }
 }
 
 /// One component schema migration step: converts a component value stored at
@@ -645,11 +655,15 @@ pub struct Engine {
     /// component and are removed by `unregister_component`.
     migrators: MigratorTable,
     events: Vec<Event>,
-    script_runtime: Option<Box<dyn ScriptRuntime>>,
     /// Monotonic counter bumped by every world mutation (commands, ticks,
     /// world load/reset) and by component registration changes. Clients use
     /// it for optimistic concurrency checks.
     revision: u64,
+    /// Counter bumped only when the whole world is replaced (`reset` or
+    /// `load_world`). Plugins that keep per-world state compare this value
+    /// to detect a replacement; the revision cannot serve that purpose
+    /// because every command, including a script's own, changes it.
+    world_generation: u64,
     /// Session-wide watermark of delivered events: all events with a sequence
     /// number at or below this value have already been taken by a consumer.
     event_seq: u64,
@@ -662,8 +676,8 @@ impl Default for Engine {
             registry: ComponentRegistry::new(),
             migrators: MigratorTable::default(),
             events: Vec::new(),
-            script_runtime: None,
             revision: 0,
+            world_generation: 0,
             event_seq: 0,
         }
     }
@@ -1090,6 +1104,11 @@ impl Engine {
         self.event_seq
     }
 
+    /// Changes only when the whole world is replaced; see the field docs.
+    pub fn world_generation(&self) -> u64 {
+        self.world_generation
+    }
+
     /// Captures world contents, pending event count, revision, component
     /// registrations, and migrator chains so a caller can roll back to
     /// exactly this state. The registry is small, so the extra clones stay
@@ -1123,40 +1142,28 @@ impl Engine {
         events
     }
 
-    /// Installs the scripting implementation. Without a runtime, script
-    /// components remain inert data and never execute.
-    pub fn set_script_runtime(&mut self, runtime: Box<dyn ScriptRuntime>) {
-        self.script_runtime = Some(runtime);
+    /// Appends events produced outside the command path (script ticks).
+    pub fn extend_events(&mut self, events: impl IntoIterator<Item = Event>) {
+        self.events.extend(events);
     }
 
-    pub fn script_host_count(&self) -> usize {
-        self.script_runtime
-            .as_ref()
-            .map_or(0, |runtime| runtime.host_count())
-    }
-
-    pub fn shutdown_runtime(&mut self) {
-        if let Some(runtime) = &mut self.script_runtime {
-            runtime.clear();
-        }
+    /// Appends one event produced outside the command path.
+    pub fn push_event(&mut self, event: Event) {
+        self.events.push(event);
     }
 
     pub fn reset(&mut self) {
         self.world = World::default();
-        if let Some(runtime) = &mut self.script_runtime {
-            runtime.clear();
-        }
         self.revision = self.revision.wrapping_add(1);
+        self.world_generation = self.world_generation.wrapping_add(1);
         self.events.push(Event::WorldReset);
     }
 
     pub fn load_world(&mut self, world: World) -> Result<(), EngineError> {
         world.validate()?;
         self.world = world;
-        if let Some(runtime) = &mut self.script_runtime {
-            runtime.clear();
-        }
         self.revision = self.revision.wrapping_add(1);
+        self.world_generation = self.world_generation.wrapping_add(1);
         self.events.push(Event::WorldLoaded);
         Ok(())
     }
@@ -1206,7 +1213,7 @@ impl Engine {
                 self.events.push(Event::EntityRenamed { entity, name });
                 Ok(json!({ "entity": entity }))
             }
-            Command::RestoreEntity { entity } => {
+            Command::RestoreEntity { mut entity } => {
                 if entity.id == 0 {
                     return Err(EngineError::new(
                         "invalid_entity",
@@ -1220,6 +1227,34 @@ impl Engine {
                     ));
                 }
                 entity.validate()?;
+                // Restored entities come from snapshots, so their extension
+                // components face the same registry gate as a snapshot load:
+                // unknown components are refused and registered dynamic
+                // values must satisfy their schema. No version table travels
+                // with a single entity, so values are assumed to be at the
+                // registry version.
+                for (component, value) in entity.extensions.iter_mut() {
+                    let Some(descriptor) = self.registry().resolve(component) else {
+                        return Err(unknown_component(component).with_details(json!({
+                            "entity": entity.id,
+                            "component": component,
+                        })));
+                    };
+                    if !descriptor.is_dynamic() {
+                        continue;
+                    }
+                    descriptor.schema.validate(value).map_err(|cause| {
+                        EngineError::new(
+                            "invalid_component",
+                            format!("entity {} component '{component}': {cause}", entity.id),
+                        )
+                        .with_details(json!({
+                            "entity": entity.id,
+                            "component": component,
+                            "cause": cause,
+                        }))
+                    })?;
+                }
                 let id = entity.id;
                 // Keyed by entity.id so the world keeps its key == id
                 // invariant (see World::validate).
@@ -1343,26 +1378,14 @@ impl Engine {
     }
 
     fn step_once(&mut self) {
-        let dt = 1.0 / f64::from(self.world.tick_rate);
-        let tick = self.world.tick;
-        let mut pending_commands = Vec::new();
-        if let Some(runtime) = &mut self.script_runtime {
-            let output = runtime.tick(&mut self.world, tick, dt);
-            self.events.extend(output.events);
-            pending_commands = output.commands;
-        }
-
-        for (origin, command) in pending_commands {
-            if let Err(error) = self.apply(command) {
-                self.events.push(Event::ScriptCommandRejected {
-                    entity: origin,
-                    code: error.code,
-                    message: error.message,
-                });
-            }
-        }
         self.world.tick += 1;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Completes one fixed logic tick once every `FixedUpdate` system of the
+    /// host ran: the tick counter moves on and the revision follows.
+    pub fn advance_tick(&mut self) {
+        self.step_once();
     }
 
     fn entity_mut(&mut self, entity: EntityId) -> Result<&mut Entity, EngineError> {
@@ -1849,11 +1872,10 @@ mod tests {
             .remove_component(second, "game.health")
             .expect("remove last future instance");
         assert!(
-            engine
+            !engine
                 .world()
                 .extensions
-                .get(COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(COMPONENT_VERSIONS_KEY),
             "the empty table is removed from the live world"
         );
         engine
@@ -1883,11 +1905,10 @@ mod tests {
         );
         engine.apply(Command::Despawn { entity }).expect("despawn");
         assert!(
-            engine
+            !engine
                 .world()
                 .extensions
-                .get(COMPONENT_VERSIONS_KEY)
-                .is_none(),
+                .contains_key(COMPONENT_VERSIONS_KEY),
             "despawning the last carrier prunes the retained entry"
         );
         let other = spawn_one(&mut engine, "b");
@@ -2283,12 +2304,15 @@ mod tests {
         engine
             .attach_component(entity, "game.health", json!({ "hp": 7 }))
             .expect("attach");
-        let path = std::env::temp_dir().join(format!(
-            "moni-dynamic-components-{}.mnsc",
-            std::process::id()
-        ));
-        crate::scene::save_scene(engine.world(), "dynamic", &path).expect("save scene");
-        let loaded = crate::scene::load_scene(&path).expect("load scene");
+        let root = crate::scratch::scratch_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "dynamic-components",
+        );
+        let source =
+            crate::content::DirectoryContentSource::new(&root, true).expect("open scratch root");
+        crate::scene::save_scene_to(&source, engine.world(), "dynamic", "scene.mnsc")
+            .expect("save scene");
+        let loaded = crate::scene::load_scene_from(&source, "scene.mnsc").expect("load scene");
         let stored = loaded
             .entities
             .get(&entity)
@@ -2299,7 +2323,6 @@ mod tests {
             .clone();
         assert_eq!(stored["hp"], json!(7));
         assert_eq!(stored["max_hp"], json!(100));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]

@@ -1,10 +1,22 @@
 [package]
 name = "moni-core"
-version = "0.1.0"
+# The engine version: every crate in the workspace shares it, so the version
+# a project pins in game.mngp is compared against one source of truth.
+version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 
 [dependencies]
 anyhow = "1"
+globset = "0.4"
+# Plugin command argument validation. Remote `$ref` resolution (and with it
+# reqwest, TLS, and tokio) is off: schemas are local documents.
+jsonschema = { version = "0.63.2", default-features = false }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tracing = "0.1.44"
+# Content packs: the shipped game reads its scenes and assets from a zip
+# archive, and the build writes one.
+zip = { version = "9", default-features = false, features = ["deflate"] }

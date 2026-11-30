@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -109,30 +108,15 @@ impl PropertyField {
                     return Err("path must contain 1 to 256 characters".into());
                 }
                 if let Some(alias) = path.strip_prefix("res://") {
-                    if alias.is_empty()
-                        || alias.len() > 64
-                        || alias.contains("..")
-                        || !alias.chars().all(|character| {
-                            character.is_ascii_alphanumeric()
-                                || matches!(character, '-' | '_' | '.')
-                        })
-                    {
+                    if !crate::workspace::is_asset_alias(alias) {
                         return Err(
-                            "virtual asset alias must be 1-64 letters, digits, '-', or '.' without '..'"
+                            "virtual asset alias must be 1-64 letters, digits, '-', '_', or '.' without '..'"
                                 .into(),
                         );
                     }
                     return Ok(());
                 }
-                let path = Path::new(path);
-                if path.is_absolute()
-                    || path.components().any(|component| {
-                        matches!(
-                            component,
-                            Component::Prefix(_) | Component::RootDir | Component::ParentDir
-                        )
-                    })
-                {
+                if !crate::workspace::is_workspace_relative(path) {
                     return Err("path must stay inside the project".into());
                 }
             }

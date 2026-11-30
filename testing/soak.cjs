@@ -2,8 +2,18 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
-const executable = process.env.MONI_ENGINE || path.join("target", "debug", `moni-engine${process.platform === "win32" ? ".exe" : ""}`);
+// The soak gate always runs the release build: stability numbers from a debug
+// build say nothing about release behavior.
+const build = spawnSync("cargo", ["build", "--release"], { stdio: "inherit" });
+if (build.error) throw build.error;
+if (build.status !== 0) throw new Error(`cargo build --release exited with ${build.status}`);
+
+const executable = process.env.MONI_BIN || path.join("target", "release", `moni${process.platform === "win32" ? ".exe" : ""}`);
 const frames = Number(process.env.MONI_SOAK_FRAMES || "1200");
+// Memory sampling requires Windows; MONI_SOAK_MEMORY=0 turns it off
+// explicitly, which must fail the gate so a soak without samples is never a
+// silent pass.
+const memorySampling = process.env.MONI_SOAK_MEMORY !== "0";
 const child = spawn(executable, ["editor", "--frames", String(frames)], {
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -15,7 +25,7 @@ child.stdout.on("data", chunk => output += chunk);
 child.stderr.on("data", chunk => errors += chunk);
 
 function sampleMemory() {
-  if (process.platform !== "win32" || !child.pid || child.exitCode !== null) return;
+  if (!memorySampling || process.platform !== "win32" || !child.pid || child.exitCode !== null) return;
   const result = spawnSync("powershell.exe", [
     "-NoProfile",
     "-Command",
@@ -34,10 +44,13 @@ child.on("close", status => {
   const growthBytes = minimum && last ? last - minimum : 0;
   const growthPercent = minimum ? growthBytes / minimum * 100 : 0;
   const report = {
-    ok: status === 0 && (memory.length < 4 || growthBytes <= 16 * 1024 * 1024 || growthPercent <= 25),
+    // Every condition is mandatory: the exit code, enough memory samples,
+    // and both growth bounds must hold, so missing data fails the gate.
+    ok: status === 0 && memory.length >= 4 && growthBytes <= 16 * 1024 * 1024 && growthPercent <= 25,
     frames,
     status,
     durationMs: Date.now() - started,
+    memorySampling,
     memorySupported: memory.length > 0,
     samples: memory.length,
     minWorkingSetBytes: minimum,

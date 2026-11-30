@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ pub mod ui_egui;
 pub mod viewport;
 
 use document::EditorDocument;
-use ui::OverlayCache;
+use ui::{GpuOverlayInput, OverlayCache};
 use ui_egui::EditorUi;
 // Re-exported for the composition root, which resolves the startup project.
 pub use project::EditorProject;
@@ -46,6 +45,10 @@ pub struct EditorLaunch {
     /// Auto-build TypeScript once when a project opens. Automated runs
     /// (`--frames`) pass false so captures stay free of npm spawn noise.
     pub auto_build: bool,
+    /// Content source of the edited project (scenes, scripts, assets).
+    pub content: moni_core::content::SharedContent,
+    /// Writable user data source (saved scenes, captures).
+    pub user_data: moni_core::content::SharedContent,
 }
 
 pub fn run(
@@ -70,10 +73,13 @@ pub fn run(
             "--hot-reload" => hot_reload = true,
             "--golden" => {
                 index += 1;
-                golden_path = Some(moni_core::workspace_path(
-                    args.get(index)
-                        .ok_or_else(|| anyhow::anyhow!("--golden requires a path"))?,
-                )?);
+                let path = args
+                    .get(index)
+                    .ok_or_else(|| anyhow::anyhow!("--golden requires a path"))?;
+                if !moni_core::workspace::is_workspace_relative(path) {
+                    bail!("--golden requires a path relative to the user data root");
+                }
+                golden_path = Some(path.clone());
             }
             "--frames" => {
                 index += 1;
@@ -95,7 +101,7 @@ pub fn run(
     // the profile registered, so plugin-contributed component schemas
     // participate in scene validation; the editor surface stays 960x540.
     let engine = Engine::new();
-    let mut session = RuntimeSession::new(engine, launch.profile);
+    let mut session = RuntimeSession::new(engine, launch.profile, launch.content, launch.user_data);
     session.world_mut().viewport.width = 960;
     session.world_mut().viewport.height = 540;
     let event_loop = EventLoop::new().context("could not create the editor event loop")?;
@@ -164,6 +170,9 @@ struct EditorApp {
     hot_reload: bool,
     bootstrap: Option<Box<Bootstrap>>,
     gpu_samples: Vec<(f32, f32)>,
+    /// Performance-panel GPU sampling switch; off by default so the render
+    /// path never performs GPU synchronization reads until requested.
+    gpu_sampling_enabled: bool,
     /// Overlay rebuild gate: quads are rebuilt and re-installed only when the
     /// overlay inputs change; other frames keep the renderer's cached quads.
     overlay_cache: OverlayCache,
@@ -171,7 +180,8 @@ struct EditorApp {
     /// renderer never receives a UI frame there.
     ui: Option<EditorUi>,
     golden_mode: bool,
-    golden_path: Option<PathBuf>,
+    /// Capture target, relative to the session's user data source.
+    golden_path: Option<String>,
     /// The startup project as detected by the composition root; the panels
     /// track in-app project opens separately. Kept for the exit summary and
     /// for golden mode, where no UI exists.
@@ -188,7 +198,7 @@ impl EditorApp {
         session: RuntimeSession,
         scene_path: String,
         frame_limit: u64,
-        golden_path: Option<PathBuf>,
+        golden_path: Option<String>,
         hot_reload: bool,
         project: Option<EditorProject>,
         bootstrap: Box<Bootstrap>,
@@ -205,6 +215,7 @@ impl EditorApp {
             hot_reload,
             bootstrap: Some(bootstrap),
             gpu_samples: Vec::new(),
+            gpu_sampling_enabled: false,
             overlay_cache: OverlayCache::default(),
             ui: None,
             golden_mode: golden_path.is_some(),
@@ -453,6 +464,21 @@ impl ApplicationHandler for EditorApp {
                     // captures stay deterministic).
                     toggle_play(document, &mut self.ui);
                     window.request_redraw();
+                } else if let Key::Character(character) = &event.logical_key
+                    && character.as_str() == "g"
+                    && let Some(document) = self.document.as_mut()
+                {
+                    // G toggles GPU timestamp sampling in the performance
+                    // panel; off by default so the render path performs no
+                    // GPU synchronization reads until explicitly requested.
+                    self.gpu_sampling_enabled = !self.gpu_sampling_enabled;
+                    document
+                        .session_mut()
+                        .host_mut()
+                        .render_api_mut(CORE_RENDER)
+                        .expect("render plugin started")
+                        .set_gpu_sampling(self.gpu_sampling_enabled);
+                    window.request_redraw();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -535,7 +561,10 @@ impl ApplicationHandler for EditorApp {
                         document.scene_path(),
                         preparation_ms,
                         self.frame_ms,
-                        &self.gpu_samples,
+                        GpuOverlayInput {
+                            samples: &self.gpu_samples,
+                            enabled: self.gpu_sampling_enabled,
+                        },
                         loaded_vertices,
                     ) && let Some(render) = document
                         .session_mut()
@@ -560,13 +589,25 @@ impl ApplicationHandler for EditorApp {
                         render.set_egui_frame(&mut frame);
                     }
                 }
-                if let Some(path) = self.golden_path.take()
-                    && let Some(render) = document
-                        .session_mut()
-                        .host_mut()
-                        .render_api_mut(CORE_RENDER)
-                {
-                    render.capture_next(path);
+                if let Some(path) = self.golden_path.take() {
+                    match document.session().user_data().physical_path(&path) {
+                        Ok(target) => {
+                            if let Some(render) = document
+                                .session_mut()
+                                .host_mut()
+                                .render_api_mut(CORE_RENDER)
+                            {
+                                render.capture_next(target);
+                            }
+                        }
+                        Err(error) => {
+                            self.failure =
+                                Some(anyhow::Error::new(error).context(format!(
+                                    "could not resolve the capture target '{path}'"
+                                )));
+                            event_loop.exit();
+                        }
+                    }
                 }
                 let started = Instant::now();
                 match document
@@ -577,12 +618,20 @@ impl ApplicationHandler for EditorApp {
                     Ok(()) => match document.session_mut().host_mut().last_render_status() {
                         Some(RenderStatus::Rendered) => {
                             self.frame_ms = started.elapsed().as_secs_f64() * 1_000.0;
-                            if let Some(render) = document
-                                .session_mut()
-                                .host_mut()
-                                .render_api_mut(CORE_RENDER)
+                            if self.gpu_sampling_enabled
+                                && let Some(render) = document
+                                    .session_mut()
+                                    .host_mut()
+                                    .render_api_mut(CORE_RENDER)
                             {
                                 self.gpu_samples.extend(render.take_gpu_samples());
+                                // The overlay needs the latest pair only; a
+                                // bounded window keeps memory flat.
+                                const GPU_SAMPLE_CAPACITY: usize = 64;
+                                if self.gpu_samples.len() > GPU_SAMPLE_CAPACITY {
+                                    let excess = self.gpu_samples.len() - GPU_SAMPLE_CAPACITY;
+                                    self.gpu_samples.drain(..excess);
+                                }
                             }
                             self.frames += 1;
                             if self.frame_limit != 0 && self.frames >= self.frame_limit {

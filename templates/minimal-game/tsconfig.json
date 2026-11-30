@@ -4,8 +4,7 @@
     "module": "none",
     "lib": ["ES2020"],
     "strict": true,
-    "rootDir": "scripts",
-    "outDir": "build"
+    "noEmit": true
   },
   "include": ["scripts/**/*.ts", "engine-api.d.ts"]
 }

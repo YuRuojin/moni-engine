@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, mpsc};
@@ -55,6 +54,8 @@ pub struct AssetRuntime {
     sender: SyncSender<AssetCommand>,
     receiver: Receiver<AssetResponse>,
     worker: Option<JoinHandle<()>>,
+    /// Where asset bytes come from; the worker thread holds a second handle.
+    content: moni_core::content::SharedContent,
     pending: BTreeMap<u64, PendingAsset>,
     ids: BTreeMap<String, u64>,
     cache: BTreeMap<String, Arc<FbxMesh>>,
@@ -70,24 +71,30 @@ pub struct AssetRuntime {
 }
 
 impl AssetRuntime {
-    pub fn new() -> Self {
-        Self::new_with_options(false)
+    /// A runtime without hot reload that reads every asset through
+    /// `content`.
+    pub fn new(content: moni_core::content::SharedContent) -> Self {
+        Self::new_with_options(content, false)
     }
 
     /// `hot_reload` enables mtime+size fingerprint checks during `poll` for
     /// referenced, cached assets. Players and shipping builds keep it off so
     /// they pay zero per-frame stat cost.
-    pub fn new_with_options(hot_reload: bool) -> Self {
+    pub fn new_with_options(content: moni_core::content::SharedContent, hot_reload: bool) -> Self {
         let (sender, request_receiver) = mpsc::sync_channel(MAX_ASSET_QUEUE);
         let (response_sender, receiver) = mpsc::sync_channel(MAX_ASSET_QUEUE);
         let worker = std::thread::Builder::new()
             .name("moni-asset-loader".to_string())
-            .spawn(move || worker_loop(request_receiver, response_sender))
+            .spawn({
+                let content = Arc::clone(&content);
+                move || worker_loop(request_receiver, response_sender, content)
+            })
             .expect("could not spawn asset worker");
         Self {
             sender,
             receiver,
             worker: Some(worker),
+            content,
             pending: BTreeMap::new(),
             ids: BTreeMap::new(),
             cache: BTreeMap::new(),
@@ -101,6 +108,20 @@ impl AssetRuntime {
             hot_reload,
             shutdown: false,
         }
+    }
+
+    /// Whether `poll` checks referenced assets for source changes.
+    pub fn hot_reload(&self) -> bool {
+        self.hot_reload
+    }
+
+    /// Cheap content proxy: modification time plus size catches developer
+    /// edits without hashing whole files on the frame path.
+    fn fingerprint(&self, physical: &str) -> anyhow::Result<(SystemTime, u64)> {
+        Ok((
+            self.content.modified(physical)?,
+            self.content.len(physical)?,
+        ))
     }
 
     /// Installs the virtual alias table. `res://<alias>` asset paths resolve
@@ -136,7 +157,6 @@ impl AssetRuntime {
             return Ok(());
         }
         let physical = self.resolve_physical(path)?;
-        let absolute = moni_core::workspace_path(&physical)?;
         let kind = asset_kind(&physical)?;
         let id = self.next_id;
         self.next_id = self
@@ -144,9 +164,12 @@ impl AssetRuntime {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("asset ID overflow"))?;
         let cancel = Arc::new(AtomicBool::new(false));
+        // The request carries the source-relative path: the worker reads the
+        // bytes through the content source, so nothing depends on the
+        // process working directory.
         let request = AssetRequest {
             id,
-            path: absolute.to_string_lossy().into_owned(),
+            path: physical.clone(),
             kind,
             cancel: Arc::clone(&cancel),
         };
@@ -163,7 +186,7 @@ impl AssetRuntime {
             },
         );
         if self.hot_reload
-            && let Ok(fingerprint) = fingerprint(&absolute)
+            && let Ok(fingerprint) = self.fingerprint(&physical)
         {
             self.fingerprints.insert(path.to_string(), fingerprint);
         }
@@ -261,10 +284,7 @@ impl AssetRuntime {
             let Ok(physical) = self.resolve_physical(path) else {
                 continue;
             };
-            let Ok(absolute) = moni_core::workspace_path(&physical) else {
-                continue;
-            };
-            let Ok(current) = fingerprint(&absolute) else {
+            let Ok(current) = self.fingerprint(&physical) else {
                 continue;
             };
             match self.fingerprints.get(path) {
@@ -347,21 +367,28 @@ impl Drop for AssetRuntime {
     }
 }
 
-fn worker_loop(receiver: Receiver<AssetCommand>, sender: SyncSender<AssetResponse>) {
+fn worker_loop(
+    receiver: Receiver<AssetCommand>,
+    sender: SyncSender<AssetResponse>,
+    content: moni_core::content::SharedContent,
+) {
     while let Ok(command) = receiver.recv() {
         match command {
             AssetCommand::Load(request) => {
                 if request.cancel.load(Ordering::Acquire) {
                     continue;
                 }
-                let result = match request.kind {
-                    AssetKind::Fbx => crate::fbx::load_fbx(std::path::Path::new(&request.path)),
-                    AssetKind::Cooked => {
-                        crate::cooked::read_cooked_mesh(std::path::Path::new(&request.path))
-                    }
-                }
-                .map(Arc::new)
-                .map_err(|error| format!("{error:#}"));
+                let result = content
+                    .read(&request.path)
+                    .map_err(|error| format!("could not read asset '{}': {error}", request.path))
+                    .and_then(|bytes| {
+                        match request.kind {
+                            AssetKind::Fbx => crate::fbx::load_fbx_bytes(&bytes, &request.path),
+                            AssetKind::Cooked => crate::cooked::decode_cooked_mesh(&bytes),
+                        }
+                        .map_err(|error| format!("{error:#}"))
+                    })
+                    .map(Arc::new);
                 if request.cancel.load(Ordering::Acquire) {
                     continue;
                 }
@@ -386,18 +413,12 @@ fn asset_kind(path: &str) -> anyhow::Result<AssetKind> {
     }
 }
 
-/// Cheap content proxy: mtime plus size catches developer edits without
-/// hashing whole files on the frame path.
-fn fingerprint(path: &std::path::Path) -> anyhow::Result<(SystemTime, u64)> {
-    let metadata = fs::metadata(path)?;
-    Ok((metadata.modified()?, metadata.len()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cooked::write_cooked_mesh;
     use crate::fbx::{FbxMesh, FbxVertex};
+    use std::fs;
 
     fn mesh_with_vertices(count: usize) -> FbxMesh {
         FbxMesh {
@@ -417,6 +438,18 @@ mod tests {
         format!("{directory}/{label}.mnec")
     }
 
+    /// A directory source over the crate directory (the test binary's
+    /// working directory), where the fixtures above are written.
+    fn test_source() -> moni_core::content::SharedContent {
+        std::sync::Arc::new(
+            moni_core::content::DirectoryContentSource::new(
+                std::env::current_dir().expect("cwd"),
+                true,
+            )
+            .expect("open the crate directory"),
+        )
+    }
+
     fn wait_for<F: FnMut() -> bool>(mut condition: F) {
         for _ in 0..2_000 {
             if condition() {
@@ -429,7 +462,7 @@ mod tests {
 
     #[test]
     fn unknown_virtual_alias_is_rejected() {
-        let mut runtime = AssetRuntime::new();
+        let mut runtime = AssetRuntime::new(test_source());
         let error = runtime
             .load("res://missing")
             .expect_err("unknown alias must fail");
@@ -441,7 +474,7 @@ mod tests {
         let path = temp_asset_path("alias-basic");
         write_cooked_mesh(std::path::Path::new(&path), &mesh_with_vertices(4))
             .expect("write cooked fixture");
-        let mut runtime = AssetRuntime::new();
+        let mut runtime = AssetRuntime::new(test_source());
         runtime.set_aliases(&BTreeMap::from([("mesh".to_string(), path.clone())]));
         runtime
             .set_references(BTreeMap::from([("res://mesh".to_string(), 1)]))
@@ -462,7 +495,7 @@ mod tests {
         let path = temp_asset_path("alias-reload");
         write_cooked_mesh(std::path::Path::new(&path), &mesh_with_vertices(4))
             .expect("write cooked fixture");
-        let mut runtime = AssetRuntime::new_with_options(true);
+        let mut runtime = AssetRuntime::new_with_options(test_source(), true);
         runtime.set_aliases(&BTreeMap::from([("mesh".to_string(), path.clone())]));
         runtime
             .set_references(BTreeMap::from([("res://mesh".to_string(), 1)]))
@@ -495,7 +528,7 @@ mod tests {
         let path = temp_asset_path("alias-static");
         write_cooked_mesh(std::path::Path::new(&path), &mesh_with_vertices(4))
             .expect("write cooked fixture");
-        let mut runtime = AssetRuntime::new();
+        let mut runtime = AssetRuntime::new(test_source());
         runtime.set_aliases(&BTreeMap::from([("mesh".to_string(), path.clone())]));
         runtime
             .set_references(BTreeMap::from([("res://mesh".to_string(), 1)]))

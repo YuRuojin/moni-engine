@@ -26,7 +26,6 @@ pub fn run_with_profile(args: Vec<String>, profile: Profile) -> anyhow::Result<(
 }
 
 fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow::Result<()> {
-    let mut script = None;
     let mut scene = "2d";
     let mut world_path = None;
     let mut profile_name = "default".to_string();
@@ -39,14 +38,6 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "--script" => {
-                index += 1;
-                script = Some(
-                    args.get(index)
-                        .ok_or_else(|| anyhow::anyhow!("--script requires a path"))?
-                        .clone(),
-                );
-            }
             "--scene" => {
                 index += 1;
                 scene = args
@@ -147,34 +138,37 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
     // core.render is actually in the effective tree.
     if benchmark
         && profile
-            .resolve(&moni_core::profile::Target::current())?
+            .resolve(
+                &moni_core::profile::Target::current(),
+                &crate::bootstrap::plugin_registry(),
+            )?
             .contains("core.render")
     {
         profile = profile.with_config("core.render", json!({ "collectGpuTimestamps": true }));
     }
+    let workspace = bootstrap::Workspace::current()?;
     // The demo scenes still require built example scripts; the check stays
     // ahead of the event loop so a missing npm build fails immediately.
     if world_path.is_none() {
-        let script = script.unwrap_or_else(|| "examples/dist/model-orbit.js".to_string());
-        let script_path = moni_core::workspace_path(&script)?;
-        std::fs::read_to_string(&script_path).with_context(|| {
-            format!(
-                "could not read {}; run 'npm install && npm run build' first",
-                script_path.display()
-            )
-        })?;
+        workspace
+            .content()
+            .read("examples/dist/model-orbit.js")
+            .context("could not read the demo script; run 'npm install && npm run build' first")?;
     }
-    // RuntimeSession::load_scene takes workspace-relative paths, so absolute
-    // --world inputs are normalized against the current directory.
+    // `RuntimeSession::load_scene` takes content-relative paths, so an
+    // absolute `--world` input is normalized against the workspace root.
     let scene_path = match world_path {
         Some(world_path) => {
             let path = PathBuf::from(&world_path);
             if path.is_absolute() {
-                let cwd = std::env::current_dir()?;
-                let relative = path.strip_prefix(&cwd).map_err(|_| {
-                    anyhow::anyhow!("--world paths must stay inside the current workspace")
+                let root = workspace.root()?;
+                let relative = path.strip_prefix(&root).map_err(|_| {
+                    anyhow::anyhow!(
+                        "--world paths must stay inside the workspace {}",
+                        root.display()
+                    )
                 })?;
-                Some(relative.to_string_lossy().into_owned())
+                Some(relative.to_string_lossy().replace('\\', "/"))
             } else {
                 Some(world_path)
             }
@@ -190,7 +184,8 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
     };
     let event_loop = EventLoop::new().context("could not create the window event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let session = bootstrap::client_session(scene_path.as_deref(), profile, hot_reload)?;
+    let session =
+        bootstrap::client_session(scene_path.as_deref(), profile, hot_reload, &workspace)?;
     let mut app = ClientApp::new(session, frame_limit, benchmark, warmup_frames)?;
     event_loop
         .run_app(&mut app)
@@ -210,7 +205,7 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
             warmup_frames,
             std::mem::take(&mut app.frame_samples),
         )?;
-        write_report(&report, &output)?;
+        write_report(&workspace, &report, &output)?;
         let preparation_output = Path::new(&output)
             .parent()
             .unwrap_or_else(|| Path::new(""))
@@ -225,7 +220,7 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
             warmup_frames,
             std::mem::take(&mut app.preparation_samples),
         )?;
-        write_report(&preparation_report, &preparation_output)?;
+        write_report(&workspace, &preparation_report, &preparation_output)?;
         let render = app
             .session
             .host_mut()
@@ -267,8 +262,8 @@ fn run_internal(args: Vec<String>, profile_override: Option<Profile>) -> anyhow:
                 warmup_frames,
                 main_samples,
             )?;
-            write_report(&shadow_report, &shadow_path)?;
-            write_report(&main_report, &main_path)?;
+            write_report(&workspace, &shadow_report, &shadow_path)?;
+            write_report(&workspace, &main_report, &main_path)?;
             json!({
                 "supported": true,
                 "shadow": { "output": shadow_path, "summary": shadow_report.summary },
@@ -412,14 +407,25 @@ impl ApplicationHandler for ClientApp {
                 // Two-phase startup: the render plugin registered headlessly
                 // during client_session; attach the surface and start it now.
                 let result = if self.session.host_mut().has_plugin(CORE_RENDER) {
-                    if let Some(render) = self
+                    let attached = self
                         .session
-                        .host_mut()
-                        .plugin_mut::<RenderPlugin>(CORE_RENDER)
-                    {
-                        render.set_window(Arc::clone(&window));
+                        .user_data()
+                        .physical_path("target/crash-reports")
+                        .context("could not resolve the crash report directory")
+                        .map(|directory| {
+                            if let Some(render) = self
+                                .session
+                                .host_mut()
+                                .plugin_mut::<RenderPlugin>(CORE_RENDER)
+                            {
+                                render.set_window(Arc::clone(&window));
+                                render.set_crash_report_dir(directory);
+                            }
+                        });
+                    match attached {
+                        Ok(()) => self.start_render(),
+                        Err(error) => Err(error),
                     }
-                    self.start_render()
                 } else {
                     Ok(())
                 };
@@ -473,6 +479,26 @@ impl ApplicationHandler for ClientApp {
                     return;
                 }
                 let events = self.session.host_mut().take_events();
+                // Script failures used to be dropped here; every script error
+                // now lands in the stderr log with its code and location.
+                for event in &events {
+                    if let moni_core::engine::Event::ScriptError {
+                        entity,
+                        code,
+                        message,
+                        line,
+                        column,
+                    } = event
+                    {
+                        tracing::error!(
+                            entity,
+                            code = code.as_str(),
+                            line = line.map(|value| value.to_string()).unwrap_or_default(),
+                            column = column.map(|value| value.to_string()).unwrap_or_default(),
+                            "{message}"
+                        );
+                    }
+                }
                 let title_state = (
                     self.session.world().tick,
                     self.session.world().entities.len(),

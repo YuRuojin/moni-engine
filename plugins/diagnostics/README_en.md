@@ -27,4 +27,4 @@ Provide CPU frame-time, memory, and script-timing capture for fixed scenes, whil
 
 ## Current limitations
 
-`testing/` provides CPU benchmarks with fixed external FBX scenes and main/shadow-pass GPU timestamps sampled every 30 frames when supported. GPU sampling is enabled only for benchmarks. Pluggable metric registration, replay files, memory curves, and long-run stability tests remain absent, so current data does not establish overall performance goals.
+`testing/` provides CPU benchmarks with fixed external FBX scenes; when supported, main/shadow-pass GPU timestamps are sampled every 30 frames, enabled by default in benchmark mode and toggled explicitly with G in the editor performance panel (timestamps are read one frame late through an asynchronous mapping, so the render path performs no synchronous readback). Pluggable metric registration, replay files, memory curves, and long-run stability tests remain absent, so current data does not establish overall performance goals.
